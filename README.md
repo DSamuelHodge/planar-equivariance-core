@@ -2,11 +2,6 @@
 
 A matrix-free equivariant tensor engine based on Pearce-Crump's diagrammatic factorization (sigma_in -> planar_mult -> sigma_out).
 
-## Scaling Note
-
-- Rank-2 (`2→2`) Brauer layers scale to arbitrary `n`.
-- Rank-4 (`4→4`) fused fast paths (`full_perm_gather` and `trace4`/`cup4`) cover `n⁴ ≤ 4096` (`n = 3..8`) and fall back cleanly above `n = 8`.
-
 ## Quickstart
 
 ```bash
@@ -29,6 +24,11 @@ layer = MatrixFreePlanarLinear(
 x = torch.randn(8, 16, 3, 3)
 y = layer(x)  # (8, 16, 3, 3), strictly O(3)-equivariant
 ```
+
+## Scaling Note
+
+- Rank-2 (`2→2`) Brauer layers scale to arbitrary `n`.
+- Rank-4 (`4→4`) fused fast paths (`full_perm_gather` and `trace4`/`cup4`) cover `n⁴ ≤ 4096` (`n = 3..8`) and fall back cleanly above `n = 8`.
 
 ## Licensing (Open Community Edition & Commercial License)
 
