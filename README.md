@@ -6,6 +6,8 @@
 
 A matrix-free equivariant tensor engine based on Pearce-Crump's diagrammatic factorization (sigma_in -> planar_mult -> sigma_out).
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/planar-equivariance-core/blob/main/notebooks/demo_planarmult.ipynb)
+
 ## Abstract
 
 Group-equivariant neural networks face two structural bottlenecks. General-group constraint solvers (e.g., `EMLP`) materialize dense weight-space intertwiner projectors of size $n^{k+l} \times n^{k+l}$, hitting an $O(n^{2(k+l)})$ memory wall (in `float32`, rank $4 \to 4$ requires $16.0\,\text{GB}$ at $n=4$, $10.5\,\text{TB}$ at $n=6$, and $1.05\,\text{PB}$ at $n=8$). Conversely, spherical-harmonic pipelines (e.g., `e3nn`) avoid dense projectors via Clebsch–Gordan products, but remain specialized to $O(3)/SE(3)$, incur heavy transform overhead on high-order Cartesian tensors, and do not extend naturally to symplectic $Sp(n)$ or permutation ($S_n$) symmetries.
