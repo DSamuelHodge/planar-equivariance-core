@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "planar-equivariance-core"
 version = "0.1.0"
-description = "Matrix-free equivariant tensor engine for O(n), SO(n), Sp(n), and S_n using Pearce-Crump diagrammatic factorization with fused Triton CUDA kernels."
+description = "Matrix-free equivariant tensor engine for O(n), SO(n), Sp(n), and S_n via Pearce-Crump diagrammatic factorization (sigma_in -> planar_mult -> sigma_out)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "AGPL-3.0-only OR Commercial"}
