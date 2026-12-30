@@ -314,7 +314,7 @@ if HAS_TRITON:
             s1 = tl.load(sg + 1)
             s2 = tl.load(sg + 2)
             s3 = tl.load(sg + 3)
-            p_idx = (a0 * s0 + a1 * s1 + a2 * s2 + a3 * s3).to(tl.int64)
+            p_idx = a0 * s0 + a1 * s1 + a2 * s2 + a3 * s3
             w_g_base = W_ptr + g * (C_out * C_in)
             for c0 in range(0, C_in, BLOCK_C):
                 offs_c = c0 + tl.arange(0, BLOCK_C)
@@ -325,7 +325,7 @@ if HAS_TRITON:
                     other=0.0,
                 )
                 x_tile = tl.load(
-                    x_b_base + offs_c[:, None].to(tl.int64) * n_sp + p_idx[None, :],
+                    x_b_base + offs_c[:, None] * n_sp + p_idx[None, :],
                     mask=mask_c[:, None] & mask_p[None, :],
                     other=0.0,
                 )
@@ -333,7 +333,7 @@ if HAS_TRITON:
 
         out_base = Out_ptr + b_i64 * (C_out * n_sp)
         tl.store(
-            out_base + offs_o[:, None].to(tl.int64) * n_sp + offs_p[None, :].to(tl.int64),
+            out_base + offs_o[:, None] * n_sp + offs_p[None, :],
             acc.to(Out_ptr.dtype.element_ty),
             mask=mask_o[:, None] & mask_p[None, :],
         )
@@ -385,7 +385,7 @@ if HAS_TRITON:
             s1 = tl.load(sg + 1)
             s2 = tl.load(sg + 2)
             s3 = tl.load(sg + 3)
-            p_inv = (a0 * s0 + a1 * s1 + a2 * s2 + a3 * s3).to(tl.int64)
+            p_inv = a0 * s0 + a1 * s1 + a2 * s2 + a3 * s3
             w_g_base = W_ptr + g * (C_out * C_in)
             for o0 in range(0, C_out, BLOCK_O):
                 offs_o = o0 + tl.arange(0, BLOCK_O)
@@ -396,7 +396,7 @@ if HAS_TRITON:
                     other=0.0,
                 )
                 do_tile = tl.load(
-                    do_b_base + offs_o[:, None].to(tl.int64) * n_sp + p_inv[None, :],
+                    do_b_base + offs_o[:, None] * n_sp + p_inv[None, :],
                     mask=mask_o[:, None] & mask_p[None, :],
                     other=0.0,
                 )
@@ -404,7 +404,7 @@ if HAS_TRITON:
 
         dx_base = dX_ptr + b_i64 * (C_in * n_sp)
         tl.store(
-            dx_base + offs_c[:, None].to(tl.int64) * n_sp + offs_p[None, :].to(tl.int64),
+            dx_base + offs_c[:, None] * n_sp + offs_p[None, :],
             acc.to(dX_ptr.dtype.element_ty),
             mask=mask_c[:, None] & mask_p[None, :],
         )
@@ -475,14 +475,14 @@ if HAS_TRITON:
                 rem = rem - a1 * n2
                 a2 = rem // n
                 a3 = rem - a2 * n
-                p_idx = (a0 * s0 + a1 * s1 + a2 * s2 + a3 * s3).to(tl.int64)
+                p_idx = a0 * s0 + a1 * s1 + a2 * s2 + a3 * s3
                 do_tile = tl.load(
-                    do_b + offs_o[:, None].to(tl.int64) * n_sp + offs_p[None, :].to(tl.int64),
+                    do_b + offs_o[:, None] * n_sp + offs_p[None, :],
                     mask=mask_o[:, None] & mask_p[None, :],
                     other=0.0,
                 )
                 x_tile_t = tl.load(
-                    x_b + offs_c[:, None].to(tl.int64) * n_sp + p_idx[None, :],
+                    x_b + offs_c[:, None] * n_sp + p_idx[None, :],
                     mask=mask_c[:, None] & mask_p[None, :],
                     other=0.0,
                 )
@@ -1573,6 +1573,215 @@ if HAS_TRITON:
 
     _op_mix_4_2_fwd.register_autograd(_mix_4_2_bwd, setup_context=_mix_4_2_setup)
 
+    # Single-dispatch fused O(n) 4->2 custom_op (1 fwd boxing + 1 bwd boxing instead of 5!)
+    @torch.library.custom_op("planar_eq::triton_o_4_2_fused", mutates_args=())
+    def _op_o_4_2_fused(
+        x_flat: torch.Tensor,
+        w_id: torch.Tensor,
+        w_tr: torch.Tensor,
+        w_r0: torch.Tensor,
+        n: int,
+        allow_tf32: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, C_in, n4 = x_flat.shape
+        C_out = w_id.shape[1]
+        n2 = n * n
+        n3 = n2 * n
+        xc = x_flat.contiguous()
+        h_r2 = torch.empty((B, 6, C_in, n2), device=xc.device, dtype=xc.dtype)
+        bc_t = 16 if C_in <= 16 else 32
+        bp_t = 16 if n2 <= 16 else 32
+        _trace4_r2_kernel[(triton.cdiv(n2, bp_t), triton.cdiv(C_in, bc_t), B * 6)](
+            xc, h_r2, C_in, n, n2, n3, n4, bc_t, bp_t
+        )
+        h_r0 = (
+            h_r2[:, :3]
+            .view(B, 3, C_in, n, n)
+            .diagonal(dim1=-2, dim2=-1)
+            .sum(dim=-1, dtype=torch.float32)
+            .to(xc.dtype)
+            .contiguous()
+        )
+        out = torch.empty((B, C_out, n2), device=xc.device, dtype=xc.dtype)
+        block_o = 16 if C_out <= 16 else 32
+        block_c = 16 if C_in <= 16 else 32
+        block_p = 16 if n2 <= 16 else (32 if n2 <= 32 else 64)
+        _mix_4_2_fwd_kernel[(triton.cdiv(n2, block_p), triton.cdiv(C_out, block_o), B)](
+            h_r2,
+            h_r0,
+            w_id.contiguous(),
+            w_tr.contiguous(),
+            w_r0.contiguous(),
+            out,
+            B,
+            C_in,
+            C_out,
+            n,
+            n2,
+            allow_tf32,
+            block_o,
+            block_p,
+            block_c,
+        )
+        return out, h_r2, h_r0
+
+    @_op_o_4_2_fused.register_fake
+    def _fake_o_4_2_fused(
+        x_flat: torch.Tensor,
+        w_id: torch.Tensor,
+        w_tr: torch.Tensor,
+        w_r0: torch.Tensor,
+        n: int,
+        allow_tf32: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, C_in, _ = x_flat.shape
+        C_out = w_id.shape[1]
+        return (
+            torch.empty((B, C_out, n * n), device=x_flat.device, dtype=x_flat.dtype),
+            torch.empty((B, 6, C_in, n * n), device=x_flat.device, dtype=x_flat.dtype),
+            torch.empty((B, 3, C_in), device=x_flat.device, dtype=x_flat.dtype),
+        )
+
+    @torch.library.custom_op("planar_eq::triton_o_4_2_fused_bwd", mutates_args=())
+    def _op_o_4_2_fused_bwd(
+        grad_out: torch.Tensor,
+        h_r2: torch.Tensor,
+        h_r0: torch.Tensor,
+        w_id: torch.Tensor,
+        w_tr: torch.Tensor,
+        w_r0: torch.Tensor,
+        n: int,
+        need_x: bool,
+        need_w: bool,
+        allow_tf32: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, C_out, n2 = grad_out.shape
+        C_in = w_id.shape[2]
+        n3 = n2 * n
+        n4 = n2 * n2
+        doc = grad_out.contiguous()
+        tr_do = doc.view(B, C_out, n, n).diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+
+        block_o = 16 if C_out <= 16 else 32
+        block_c = 16 if C_in <= 16 else 32
+        block_p = 16 if n2 <= 16 else (32 if n2 <= 32 else 64)
+
+        if need_x:
+            grad_h_r2 = torch.empty((B, 6, C_in, n2), device=doc.device, dtype=doc.dtype)
+            _mix_4_2_bwd_h_kernel[(triton.cdiv(n2, block_p), triton.cdiv(C_in, block_c), B * 6)](
+                doc,
+                w_id.contiguous(),
+                w_tr.contiguous(),
+                grad_h_r2,
+                B,
+                C_in,
+                C_out,
+                n,
+                n2,
+                allow_tf32,
+                block_c,
+                block_p,
+                block_o,
+            )
+            w_r0_2d = w_r0.permute(1, 0, 2).reshape(C_out, 3 * C_in)
+            grad_h_r0 = torch.matmul(tr_do, w_r0_2d).reshape(B, 3, C_in).contiguous()
+            dx = torch.empty((B, C_in, n4), device=doc.device, dtype=doc.dtype)
+            bo_c = 16 if C_in <= 16 else 32
+            _cup_accum_44_kernel[(triton.cdiv(n4, 64), triton.cdiv(C_in, bo_c), B)](
+                dx, grad_h_r2, grad_h_r0, C_in, n, n2, n3, n4, False, bo_c, 64
+            )
+        else:
+            dx = torch.empty((0,), device=doc.device, dtype=doc.dtype)
+
+        if need_w:
+            split_b = max(1, min(16, B // 4 if B >= 8 else 1))
+            dw_id_p = torch.empty((6, split_b, C_out, C_in), device=doc.device, dtype=torch.float32)
+            dw_tr_p = torch.empty((6, split_b, C_out, C_in), device=doc.device, dtype=torch.float32)
+            _mix_4_2_bwd_w_kernel[
+                (6, triton.cdiv(C_out, block_o) * triton.cdiv(C_in, block_c), split_b)
+            ](
+                doc,
+                h_r2.contiguous(),
+                dw_id_p,
+                dw_tr_p,
+                B,
+                C_in,
+                C_out,
+                n,
+                n2,
+                split_b,
+                allow_tf32,
+                block_o,
+                block_c,
+                block_p,
+            )
+            w_dt = w_id.dtype
+            dw_id = (dw_id_p.squeeze(1) if split_b == 1 else dw_id_p.sum(dim=1)).to(w_dt)
+            dw_tr = (dw_tr_p.squeeze(1) if split_b == 1 else dw_tr_p.sum(dim=1)).to(w_dt)
+            dw_r0 = (
+                torch.matmul(tr_do.float().t(), h_r0.reshape(B, 3 * C_in).float())
+                .reshape(C_out, 3, C_in)
+                .permute(1, 0, 2)
+                .to(w_dt)
+                .contiguous()
+            )
+        else:
+            dw_id = torch.empty((0,), device=doc.device, dtype=w_id.dtype)
+            dw_tr = dw_id
+            dw_r0 = dw_id
+        return dx, dw_id, dw_tr, dw_r0
+
+    @_op_o_4_2_fused_bwd.register_fake
+    def _fake_o_4_2_fused_bwd(
+        grad_out: torch.Tensor,
+        h_r2: torch.Tensor,
+        h_r0: torch.Tensor,
+        w_id: torch.Tensor,
+        w_tr: torch.Tensor,
+        w_r0: torch.Tensor,
+        n: int,
+        need_x: bool,
+        need_w: bool,
+        allow_tf32: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, C_out, _ = grad_out.shape
+        C_in = w_id.shape[2]
+        dx = torch.empty((B, C_in, n ** 4), device=grad_out.device, dtype=grad_out.dtype) if need_x else torch.empty((0,), device=grad_out.device, dtype=grad_out.dtype)
+        if need_w:
+            dw_id = torch.empty((6, C_out, C_in), device=grad_out.device, dtype=w_id.dtype)
+            dw_tr = torch.empty((6, C_out, C_in), device=grad_out.device, dtype=w_id.dtype)
+            dw_r0 = torch.empty((3, C_out, C_in), device=grad_out.device, dtype=w_id.dtype)
+        else:
+            dw_id = torch.empty((0,), device=grad_out.device, dtype=w_id.dtype)
+            dw_tr = dw_id
+            dw_r0 = dw_id
+        return dx, dw_id, dw_tr, dw_r0
+
+    def _o_4_2_fused_setup(ctx, inputs, output):
+        _, w_id, w_tr, w_r0, n, allow_tf32 = inputs
+        _, h_r2, h_r0 = output
+        ctx.save_for_backward(h_r2, h_r0, w_id, w_tr, w_r0)
+        ctx.n = n
+        ctx.allow_tf32 = allow_tf32
+
+    def _o_4_2_fused_backward(ctx, grad_out: torch.Tensor, _gh2, _gh0):
+        h_r2, h_r0, w_id, w_tr, w_r0 = ctx.saved_tensors
+        need_x = bool(ctx.needs_input_grad[0])
+        need_w = bool(ctx.needs_input_grad[1] or ctx.needs_input_grad[2] or ctx.needs_input_grad[3])
+        dx, dw_id, dw_tr, dw_r0 = _op_o_4_2_fused_bwd(
+            grad_out, h_r2, h_r0, w_id, w_tr, w_r0, ctx.n, need_x, need_w, ctx.allow_tf32
+        )
+        return (
+            dx if need_x else None,
+            dw_id if ctx.needs_input_grad[1] else None,
+            dw_tr if ctx.needs_input_grad[2] else None,
+            dw_r0 if ctx.needs_input_grad[3] else None,
+            None,
+            None,
+        )
+
+    _op_o_4_2_fused.register_autograd(_o_4_2_fused_backward, setup_context=_o_4_2_fused_setup)
+
     def _mix_2_4_setup(ctx, inputs, output):
         x_flat, w_id_t, w_tr_t, w_r0_t, n, allow_tf32 = inputs
         ctx.save_for_backward(x_flat, w_id_t, w_tr_t, w_r0_t)
@@ -2078,11 +2287,11 @@ def triton_o_4_2(
     n: int,
     allow_tf32: bool = False,
 ) -> torch.Tensor:
-    """Fused Triton ``O(n) 4->2`` op: ``trace4_all -> fused mix_4_2`` (exact adjoint bwd)."""
+    """Fused single-dispatch Triton ``O(n) 4->2`` op: ``trace4 -> mix_4_2`` (exact adjoint bwd)."""
     if not HAS_TRITON:
         raise RuntimeError("Triton is not available in this environment.")
-    h_r2, h_r0 = _op_trace4_all(x_flat, n)
-    return _op_mix_4_2_fwd(h_r2, h_r0, w_id, w_tr, w_r0, n, allow_tf32)
+    out, _, _ = _op_o_4_2_fused(x_flat, w_id, w_tr, w_r0, n, allow_tf32)
+    return out
 
 
 def triton_o_2_4(

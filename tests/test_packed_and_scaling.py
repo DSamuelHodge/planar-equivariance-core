@@ -320,3 +320,16 @@ def test_packed_linear_exact_on_equivariance_and_autograd(in_sub: str, out_sub: 
     assert x_pack.grad is not None and torch.isfinite(x_pack.grad).all()
     if layer.num_basis > 0:
         assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+
+
+def test_packed_linear_custom_op_gradcheck():
+    torch.manual_seed(83)
+    for in_sub, out_sub in [("sym2", "sym2"), ("sym2", "voigt"), ("voigt", "sym2")]:
+        layer = PackedSymmetricPlanarLinear(in_sub, out_sub, 2, 3, dim_n=3, group="O(n)").double()
+        x = torch.randn(2, 2, layer.in_dim, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(lambda inp, w: _call_with_weight(layer, inp, w), (x, layer.weight))
+
+
+def _call_with_weight(layer: PackedSymmetricPlanarLinear, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    from planar_eq.core.packed import _packed_sym_linear_op
+    return _packed_sym_linear_op(x, w, layer._ops_T)

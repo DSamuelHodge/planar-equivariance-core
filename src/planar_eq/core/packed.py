@@ -479,6 +479,105 @@ def _induced_packed_operators_f64(
     return stacked, is_scalar_id, id_scale
 
 
+@torch.library.custom_op("planar_eq::packed_sym_linear", mutates_args=())
+def _packed_sym_linear_op(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    ops_t: torch.Tensor,
+) -> torch.Tensor:
+    """Memory-efficient packed symmetric linear op: Y = sum_r (W_r @ X) @ D_r.
+
+    Avoids saving the R-expanded `(B, C_in, R, D_out)` intermediate for backward,
+    reducing peak training VRAM by ~R-fold (e.g. ~7x on Voigt->Voigt at n=8) while
+    staying 100% `torch.compile(fullgraph=True)`-safe.
+    """
+    R, C_out, C_in = weight.shape
+    B, _, D_in = x.shape
+    D_out = ops_t.shape[2]
+    out = x.new_zeros((B, C_out, D_out))
+    for r in range(R):
+        # Contract along whichever side is smaller first (C_in vs C_out)
+        if C_in <= C_out:
+            t = torch.matmul(x, ops_t[r])  # (B, C_in, D_out)
+            out.add_(torch.matmul(weight[r], t))
+        else:
+            t = torch.matmul(weight[r], x)  # (B, C_out, D_in)
+            out.add_(torch.matmul(t, ops_t[r]))
+    return out
+
+
+@_packed_sym_linear_op.register_fake
+def _packed_sym_linear_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    ops_t: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty((x.shape[0], weight.shape[1], ops_t.shape[2]), device=x.device, dtype=x.dtype)
+
+
+def _packed_sym_linear_setup(ctx, inputs, output):
+    x, weight, ops_t = inputs
+    ctx.save_for_backward(x, weight, ops_t)
+
+
+@torch.library.custom_op("planar_eq::packed_sym_linear_bwd", mutates_args=())
+def _packed_sym_linear_bwd_op(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    ops_t: torch.Tensor,
+    need_x: bool,
+    need_w: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    R, C_out, C_in = weight.shape
+    B, _, D_in = x.shape
+    D_out = ops_t.shape[2]
+
+    dx = x.new_zeros((B, C_in, D_in)) if need_x else x.new_empty((0,))
+    dw = torch.empty((R, C_out, C_in), device=weight.device, dtype=weight.dtype) if need_w else weight.new_empty((0,))
+
+    if need_w:
+        go_2d = grad_out.transpose(0, 1).reshape(C_out, B * D_out)
+    for r in range(R):
+        op_r = ops_t[r]  # (D_in, D_out)
+        if need_x:
+            if C_out <= C_in:
+                gt = torch.matmul(grad_out, op_r.t())
+                dx.add_(torch.matmul(weight[r].t(), gt))
+            else:
+                gt = torch.matmul(weight[r].t(), grad_out)
+                dx.add_(torch.matmul(gt, op_r.t()))
+        if need_w:
+            t = torch.matmul(x, op_r)
+            dw[r] = torch.matmul(go_2d, t.transpose(0, 1).reshape(C_in, B * D_out).t()).to(weight.dtype)
+    return dx, dw
+
+
+@_packed_sym_linear_bwd_op.register_fake
+def _packed_sym_linear_bwd_fake(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    ops_t: torch.Tensor,
+    need_x: bool,
+    need_w: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    dx = torch.empty_like(x) if need_x else torch.empty((0,), device=x.device, dtype=x.dtype)
+    dw = torch.empty_like(weight) if need_w else torch.empty((0,), device=weight.device, dtype=weight.dtype)
+    return dx, dw
+
+
+def _packed_sym_linear_bwd(ctx, grad_out: torch.Tensor):
+    x, weight, ops_t = ctx.saved_tensors
+    need_x = bool(ctx.needs_input_grad[0])
+    need_w = bool(ctx.needs_input_grad[1])
+    dx, dw = _packed_sym_linear_bwd_op(grad_out, x, weight, ops_t, need_x, need_w)
+    return (dx if need_x else None), (dw if need_w else None), None
+
+
+_packed_sym_linear_op.register_autograd(_packed_sym_linear_bwd, setup_context=_packed_sym_linear_setup)
+
+
 class PackedSymmetricPlanarLinear(nn.Module):
     """Equivariant linear layer operating directly on compact packed symmetric tensors.
 
@@ -527,11 +626,9 @@ class PackedSymmetricPlanarLinear(nn.Module):
         self._id_scale = id_scale
 
         if self._num_basis > 0 and not is_scalar_id:
-            # Store compact (D_in, R * D_out) projection table for single-GEMM spatial transform
-            ops_flat = ops_t.permute(1, 0, 2).reshape(self.in_dim, self._num_basis * self.out_dim).to(
-                dtype=torch.get_default_dtype()
-            ).contiguous()
-            self.register_buffer("_ops_T", ops_flat, persistent=False)
+            # Store compact (R, D_in, D_out) projection table for low-VRAM packed contraction
+            ops_buf = ops_t.to(dtype=torch.get_default_dtype()).contiguous()
+            self.register_buffer("_ops_T", ops_buf, persistent=False)
         else:
             self.register_buffer("_ops_T", None, persistent=False)
 
@@ -561,8 +658,7 @@ class PackedSymmetricPlanarLinear(nn.Module):
             ops_t, _, _ = _induced_packed_operators_f64(
                 self.in_subspace, self.out_subspace, self.dim_n, self.group
             )
-            exact = ops_t.permute(1, 0, 2).reshape(self.in_dim, self._num_basis * self.out_dim)
-            self._ops_T.copy_(exact.to(device=self._ops_T.device, dtype=torch.float64))
+            self._ops_T.copy_(ops_t.to(device=self._ops_T.device, dtype=torch.float64))
         return res
 
     @property
@@ -590,14 +686,7 @@ class PackedSymmetricPlanarLinear(nn.Module):
             if ops_t.dtype != x.dtype:
                 ops_t = ops_t.to(dtype=x.dtype)
             w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
-            # 1. Spatial packed operator projection: (B, C_in, D_in) @ (D_in, R * D_out)
-            h = torch.matmul(x, ops_t).reshape(B, self.in_channels, self._num_basis, self.out_dim)
-            # 2. Equivariant channel mixing: (C_out, R * C_in) @ (B, R * C_in, D_out)
-            w_mat = w.permute(1, 0, 2).reshape(self.out_channels, self._num_basis * self.in_channels)
-            out = torch.matmul(
-                w_mat,
-                h.transpose(1, 2).reshape(B, self._num_basis * self.in_channels, self.out_dim),
-            )
+            out = _packed_sym_linear_op(x, w, ops_t)
         if self.bias is not None:
             out = out + self.bias.view(1, self.out_channels, 1)
         return out

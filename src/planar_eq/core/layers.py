@@ -621,12 +621,8 @@ class MatrixFreePlanarLinear(nn.Module):
                 return None
 
         all_ones = all(s == 1.0 for s in sgn_id + sgn_tr + sgn_r0)
-        self.register_buffer("_f42_idx_id", torch.tensor(idx_id, dtype=torch.long), persistent=False)
-        self.register_buffer("_f42_sgn_id", torch.tensor(sgn_id, dtype=torch.float32), persistent=False)
-        self.register_buffer("_f42_idx_tr", torch.tensor(idx_tr, dtype=torch.long), persistent=False)
-        self.register_buffer("_f42_sgn_tr", torch.tensor(sgn_tr, dtype=torch.float32), persistent=False)
-        self.register_buffer("_f42_idx_r0", torch.tensor(idx_r0, dtype=torch.long), persistent=False)
-        self.register_buffer("_f42_sgn_r0", torch.tensor(sgn_r0, dtype=torch.float32), persistent=False)
+        self.register_buffer("_f42_idx_all", torch.tensor(idx_id + idx_tr + idx_r0, dtype=torch.long), persistent=False)
+        self.register_buffer("_f42_sgn_all", torch.tensor(sgn_id + sgn_tr + sgn_r0, dtype=torch.float32), persistent=False)
         return ("fused_42", all_ones)
 
     def _build_fused_24_plan(self):
@@ -705,14 +701,10 @@ class MatrixFreePlanarLinear(nn.Module):
         n = self.dim_n
         xf = x.reshape(B, C_in, n ** 4)
         w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
-        if all_ones:
-            w_id = w[self._f42_idx_id]
-            w_tr = w[self._f42_idx_tr]
-            w_r0 = w[self._f42_idx_r0]
-        else:
-            w_id = w[self._f42_idx_id] * self._f42_sgn_id.to(dtype=x.dtype).view(6, 1, 1)
-            w_tr = w[self._f42_idx_tr] * self._f42_sgn_tr.to(dtype=x.dtype).view(6, 1, 1)
-            w_r0 = w[self._f42_idx_r0] * self._f42_sgn_r0.to(dtype=x.dtype).view(3, 1, 1)
+        w_all = w.index_select(0, self._f42_idx_all)
+        if not all_ones:
+            w_all = w_all * self._f42_sgn_all.to(dtype=x.dtype).view(15, 1, 1)
+        w_id, w_tr, w_r0 = w_all.split((6, 6, 3), dim=0)
         return triton_o_4_2(xf, w_id, w_tr, w_r0, n).reshape(B, self.out_channels, n, n)
 
     def _forward_fused_24_accel(self, x: torch.Tensor) -> torch.Tensor:

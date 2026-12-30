@@ -163,13 +163,12 @@ def _levi_civita_flat_cached(
     )
 
 
-@lru_cache(maxsize=64)
-def _hodge_complement_cpu(
+def _build_hodge_complement_cpu(
     dim_n: int,
     f_b: int,
     f_t: int,
 ) -> Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[float, ...]]:
-    """Precompute sorted complement pairs (I, J) of size C(n, f_t) and parity sgn(I, J).
+    """Build sorted complement pairs (I, J) of size C(n, f_t) and parity sgn(I, J).
 
     Avoids O(n!) enumeration completely: for SO(8) 4->4 this has only C(8,4)=70 entries
     instead of 8!=40,320; for SO(10) 5->5 only C(10,5)=252 instead of 10!=3,628,800.
@@ -200,6 +199,15 @@ def _hodge_complement_cpu(
         j_flats.append(j_flat)
         signs.append(-1.0 if (inv % 2) else 1.0)
     return tuple(i_flats), tuple(j_flats), tuple(signs)
+
+
+@lru_cache(maxsize=64)
+def _hodge_complement_cpu(
+    dim_n: int,
+    f_b: int,
+    f_t: int,
+) -> Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[float, ...]]:
+    return _build_hodge_complement_cpu(dim_n, f_b, f_t)
 
 
 @lru_cache(maxsize=64)
@@ -337,7 +345,7 @@ def _apply_levi_civita_sparse(
             dim_n, f_b, f_t, x.device.type, x.device.index, x.dtype
         )
     else:
-        i_f, j_f, sgns = _hodge_complement_cpu(dim_n, f_b, f_t)
+        i_f, j_f, sgns = _build_hodge_complement_cpu(dim_n, f_b, f_t)
         i_flat = torch.tensor(i_f, device=x.device, dtype=torch.long)
         j_flat = torch.tensor(j_f, device=x.device, dtype=torch.long)
         pair_signs = torch.tensor(sgns, device=x.device, dtype=x.dtype)
