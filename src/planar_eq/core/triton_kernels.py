@@ -763,27 +763,33 @@ if HAS_TRITON:
     def _cross_2_1_bwd_w_kernel(
         dO_ptr,
         X_ptr,
-        dW_ptr,
+        dW_partial_ptr,
         B,
         C_in,
         C_out,
+        SPLIT_B,
         ALLOW_TF32: tl.constexpr,
         BLOCK_O: tl.constexpr,
         BLOCK_C: tl.constexpr,
         BLOCK_B: tl.constexpr,
     ):
-        """Fused weight gradient for cross_2_1: dW[o, c] = sum_{b, k} dO[b, o, k] * c(X[b, c])_k."""
-        pid_o = tl.program_id(0)
-        pid_c = tl.program_id(1)
+        """Split-B fused weight gradient for cross_2_1: dW[o, c] = sum_{b, k} dO[b, o, k] * c(X[b, c])_k."""
+        pid_s = tl.program_id(0)
+        pid_o = tl.program_id(1)
+        pid_c = tl.program_id(2)
         offs_o = pid_o * BLOCK_O + tl.arange(0, BLOCK_O)
         offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
         mask_o = offs_o < C_out
         mask_c = offs_c < C_in
 
+        chunk_b = tl.cdiv(B, SPLIT_B)
+        b_start = pid_s * chunk_b
+        b_end = tl.minimum(b_start + chunk_b, B)
+
         acc = tl.zeros((BLOCK_O, BLOCK_C), dtype=tl.float32)
-        for b0 in range(0, B, BLOCK_B):
+        for b0 in range(b_start, b_end, BLOCK_B):
             offs_b = b0 + tl.arange(0, BLOCK_B)
-            mask_b = offs_b < B
+            mask_b = offs_b < b_end
             do_base = dO_ptr + (offs_b[None, :] * C_out + offs_o[:, None]) * 3
             x_base = X_ptr + (offs_b[:, None] * C_in + offs_c[None, :]) * 9
             mask_ob = mask_o[:, None] & mask_b[None, :]
@@ -801,9 +807,10 @@ if HAS_TRITON:
             c2 = tl.load(x_base + 1, mask=mask_bc, other=0.0) - tl.load(x_base + 3, mask=mask_bc, other=0.0)
             acc = tl.dot(d2, c2, acc=acc, allow_tf32=ALLOW_TF32)
 
+        out_base = dW_partial_ptr + pid_s * (C_out * C_in)
         tl.store(
-            dW_ptr + offs_o[:, None] * C_in + offs_c[None, :],
-            acc.to(dW_ptr.dtype.element_ty),
+            out_base + offs_o[:, None] * C_in + offs_c[None, :],
+            acc,
             mask=mask_o[:, None] & mask_c[None, :],
         )
 
@@ -929,13 +936,14 @@ if HAS_TRITON:
         C_in = x.shape[1]
         doc = grad_out.contiguous()
         xc = x.contiguous()
-        dw = torch.empty((C_out, C_in), device=xc.device, dtype=w_dtype)
         block_o, block_c, block_b = 32, 32, 32
-        grid = (triton.cdiv(C_out, block_o), triton.cdiv(C_in, block_c))
+        split_b = max(1, min(16, triton.cdiv(B, block_b)))
+        dw_p = torch.empty((split_b, C_out, C_in), device=xc.device, dtype=torch.float32)
+        grid = (split_b, triton.cdiv(C_out, block_o), triton.cdiv(C_in, block_c))
         _cross_2_1_bwd_w_kernel[grid](
-            doc, xc, dw, B, C_in, C_out, allow_tf32, block_o, block_c, block_b
+            doc, xc, dw_p, B, C_in, C_out, split_b, allow_tf32, block_o, block_c, block_b
         )
-        return dw
+        return dw_p.sum(dim=0).to(w_dtype)
 
     @_op_cross_2_1_bwd_w.register_fake
     def _fake_cross_2_1_bwd_w(
