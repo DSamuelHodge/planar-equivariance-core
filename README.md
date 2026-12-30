@@ -6,7 +6,7 @@
 
 A matrix-free equivariant tensor engine based on Pearce-Crump's diagrammatic factorization (sigma_in -> planar_mult -> sigma_out).
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/planar-equivariance-core/blob/main/notebooks/demo_planarmult.ipynb)
+[![Open In Colab — Core Engine](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/planar-equivariance-core/blob/main/notebooks/demo_planarmult.ipynb) **Core Engine Demo** &nbsp;|&nbsp; [![Open In Colab — Higher-Order Learning](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/planar-equivariance-core/blob/main/notebooks/demo_higher_order_learning.ipynb) **Higher-Order Learning Demo ($S_n$ + $O(3)/SO(3)$)**
 
 ## Abstract
 
