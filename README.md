@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://iili.io/pxpM4AK7.jpg" alt="planar-equivariance-core banner" width="100%" border="0" />
+</p>
+
 # planar-equivariance-core
 
 A matrix-free equivariant tensor engine based on Pearce-Crump's diagrammatic factorization (sigma_in -> planar_mult -> sigma_out).
