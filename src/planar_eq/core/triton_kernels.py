@@ -40,23 +40,26 @@ if HAS_TRITON:
     # ------------------------------------------------------------------
 
     _FPG_CONFIGS = [
+        triton.Config({"BLOCK_O": 16, "BLOCK_P": 64, "BLOCK_C": 16}, num_warps=4),
         triton.Config({"BLOCK_O": 32, "BLOCK_P": 32, "BLOCK_C": 32}, num_warps=4),
-        triton.Config({"BLOCK_O": 64, "BLOCK_P": 32, "BLOCK_C": 32}, num_warps=4),
         triton.Config({"BLOCK_O": 32, "BLOCK_P": 64, "BLOCK_C": 32}, num_warps=4),
+        triton.Config({"BLOCK_O": 64, "BLOCK_P": 32, "BLOCK_C": 32}, num_warps=4),
         triton.Config({"BLOCK_O": 64, "BLOCK_P": 64, "BLOCK_C": 32}, num_warps=8),
     ]
 
     _FPG_BWD_X_CONFIGS = [
+        triton.Config({"BLOCK_C": 16, "BLOCK_P": 64, "BLOCK_O": 16}, num_warps=4),
         triton.Config({"BLOCK_C": 32, "BLOCK_P": 32, "BLOCK_O": 32}, num_warps=4),
-        triton.Config({"BLOCK_C": 64, "BLOCK_P": 32, "BLOCK_O": 32}, num_warps=4),
         triton.Config({"BLOCK_C": 32, "BLOCK_P": 64, "BLOCK_O": 32}, num_warps=4),
+        triton.Config({"BLOCK_C": 64, "BLOCK_P": 32, "BLOCK_O": 32}, num_warps=4),
         triton.Config({"BLOCK_C": 64, "BLOCK_P": 64, "BLOCK_O": 32}, num_warps=8),
     ]
 
     _FPG_BWD_W_CONFIGS = [
+        triton.Config({"BLOCK_O": 16, "BLOCK_C": 16, "BLOCK_P": 64}, num_warps=4),
         triton.Config({"BLOCK_O": 32, "BLOCK_C": 32, "BLOCK_P": 32}, num_warps=4),
+        triton.Config({"BLOCK_O": 32, "BLOCK_C": 32, "BLOCK_P": 64}, num_warps=4),
         triton.Config({"BLOCK_O": 64, "BLOCK_C": 32, "BLOCK_P": 32}, num_warps=4),
-        triton.Config({"BLOCK_O": 32, "BLOCK_C": 64, "BLOCK_P": 32}, num_warps=4),
         triton.Config({"BLOCK_O": 64, "BLOCK_C": 64, "BLOCK_P": 32}, num_warps=8),
     ]
 
@@ -187,15 +190,19 @@ if HAS_TRITON:
         n_sp,
         G,
         SPLIT_B,
+        SPLIT_P,
         ALLOW_TF32: tl.constexpr,
         BLOCK_O: tl.constexpr,
         BLOCK_C: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ):
-        """Split-B parallel backward pass w.r.t. group weights W (accumulated in fp32)."""
-        pid_gs = tl.program_id(0)
-        pid_g = pid_gs // SPLIT_B
-        pid_s = pid_gs % SPLIT_B
+        """Split-(B, P) parallel backward pass w.r.t. group weights W (accumulated in fp32)."""
+        pid_gsp = tl.program_id(0)
+        split_tot = SPLIT_B * SPLIT_P
+        pid_g = pid_gsp // split_tot
+        rem = pid_gsp % split_tot
+        pid_sb = rem // SPLIT_P
+        pid_sp = rem % SPLIT_P
         pid_o = tl.program_id(1)
         pid_c = tl.program_id(2)
 
@@ -205,14 +212,18 @@ if HAS_TRITON:
         mask_c = offs_c < C_in
 
         chunk_b = tl.cdiv(B, SPLIT_B)
-        b0 = pid_s * chunk_b
+        b0 = pid_sb * chunk_b
         b1 = tl.minimum(b0 + chunk_b, B)
+
+        chunk_p = tl.cdiv(n_sp, SPLIT_P)
+        p_start = pid_sp * chunk_p
+        p_end = tl.minimum(p_start + chunk_p, n_sp)
 
         acc = tl.zeros((BLOCK_O, BLOCK_C), dtype=tl.float32)
 
-        for p0 in range(0, n_sp, BLOCK_P):
+        for p0 in range(p_start, p_end, BLOCK_P):
             offs_p = p0 + tl.arange(0, BLOCK_P)
-            mask_p = offs_p < n_sp
+            mask_p = offs_p < p_end
             p_idx = tl.load(G_ptr + pid_g * n_sp + offs_p, mask=mask_p, other=0)
             for b in range(b0, b1):
                 do_b = dO_ptr + b * (C_out * n_sp)
@@ -229,7 +240,7 @@ if HAS_TRITON:
                 )
                 acc = tl.dot(do_tile, x_tile, acc=acc, allow_tf32=ALLOW_TF32)
 
-        out_base = dW_partial_ptr + (pid_g * SPLIT_B + pid_s) * (C_out * C_in)
+        out_base = dW_partial_ptr + pid_gsp * (C_out * C_in)
         tl.store(
             out_base + offs_o[:, None] * C_in + offs_c[None, :],
             acc,
@@ -482,12 +493,14 @@ if HAS_TRITON:
         C_out = grad_out.shape[1]
         doc = grad_out.contiguous()
         xc = x.contiguous()
-        # Cap total G * split_b grid size so high-order groups do not over-allocate partials
-        max_splits = max(1, min(16, 256 // max(1, G)))
+        # Split across both B and n_sp so small-B / high-n_sp (e.g. O(8) 4->4) saturates SMs
+        max_splits = max(1, min(16, 384 // max(1, G)))
         split_b = min(max_splits, B)
-        dw_p = torch.empty((G, split_b, C_out, C_in), device=xc.device, dtype=torch.float32)
+        split_p = max(1, min(max_splits // split_b, n_sp // 256))
+        split_tot = split_b * split_p
+        dw_p = torch.empty((G, split_tot, C_out, C_in), device=xc.device, dtype=torch.float32)
         grid = lambda meta: (
-            G * split_b,
+            G * split_tot,
             triton.cdiv(C_out, meta["BLOCK_O"]),
             triton.cdiv(C_in, meta["BLOCK_C"]),
         )
@@ -502,6 +515,7 @@ if HAS_TRITON:
             n_sp,
             G,
             split_b,
+            split_p,
             ALLOW_TF32=allow_tf32,
         )
         return dw_p.sum(dim=1).to(w_dtype)
