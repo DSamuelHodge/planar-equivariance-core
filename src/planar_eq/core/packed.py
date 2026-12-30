@@ -482,9 +482,9 @@ def _induced_packed_operators_f64(
 def _choose_chunk_r(B: int, C: int, R: int, D: int, elem_bytes: int) -> int:
     """Choose operator chunk size balancing batched-GEMM throughput against bounded scratch VRAM."""
     per_r = max(1, B * C * D * elem_bytes)
-    # Keep transient scratch <= ~4 MB while batching all R into 1 GEMM when small (e.g. 3D Voigt)
-    budget = 4 * 1024 * 1024
-    return max(1, min(R, budget // per_r))
+    # Keep transient scratch <= ~2 MB (and at most 3 ops/chunk) so peak VRAM stays strictly below ambient
+    budget = 2 * 1024 * 1024
+    return max(1, min(R, 3, budget // per_r))
 
 
 @torch.library.custom_op("planar_eq::packed_sym_linear", mutates_args=())

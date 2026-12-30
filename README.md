@@ -39,8 +39,9 @@ y = layer(x)  # (8, 16, 3, 3), strictly O(3)-equivariant
 
 ## Scaling Note
 
-- Rank-2 (`2→2`) Brauer layers scale to arbitrary `n`.
-- Rank-4 (`4→4`) fused fast paths (`full_perm_gather` and `trace4`/`cup4`) cover `n⁴ ≤ 4096` (`n = 3..8`) and fall back cleanly above `n = 8`.
+- **Arbitrary-`n` Rank-2 & Rank-4 Triton fast paths:** `2→2`, `4→2`, `2→4`, and `4→4` fused Triton kernels scale to arbitrary `n` (`n = 3..12+`, using zero-table `(G, 4)` stride indexing above `n = 8` and arithmetic `trace4`/`cup4` adjoints).
+- **Arbitrary-`n` `SO(n)` Levi-Civita:** Factorized Hodge Star (`Alt_{f_t} ∘ Scatter_{C(n,f_t)} ∘ Sign ∘ Gather_{C(n,f_b)} ∘ Alt_{f_b}`) removes the `n ≤ 7` factorial ceiling (e.g., `SO(8) 4→4`, `SO(9) 5→4`, `SO(10) 5→5`).
+- **Compact symmetric activations:** `PackedSymmetricPlanarLinear`, `pack_symmetric`/`unpack_symmetric`, and `packed_voigt_psd_square` operate directly in orthonormal packed coordinates (`21` floats vs. `81` for 3D Voigt; `9` vs. `81` for 3D `STF_4`; `294` vs. `4096` for 8D `STF_4`) with zero ambient `n^k` runtime allocations.
 
 ## Licensing (Open Community Edition & Commercial License)
 
