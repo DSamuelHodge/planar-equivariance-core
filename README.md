@@ -22,8 +22,8 @@ from planar_eq import MatrixFreePlanarLinear
 layer = MatrixFreePlanarLinear(
     group="O(n)",
     dim_n=3,
-    rank_in=2,
-    rank_out=2,
+    in_order=2,
+    out_order=2,
     in_channels=16,
     out_channels=16,
 )
