@@ -760,6 +760,54 @@ if HAS_TRITON:
         tl.store(dx_c + 8, z, mask=mask_c)
 
     @triton.jit
+    def _cross_2_1_bwd_w_kernel(
+        dO_ptr,
+        X_ptr,
+        dW_ptr,
+        B,
+        C_in,
+        C_out,
+        ALLOW_TF32: tl.constexpr,
+        BLOCK_O: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+    ):
+        """Fused weight gradient for cross_2_1: dW[o, c] = sum_{b, k} dO[b, o, k] * c(X[b, c])_k."""
+        pid_o = tl.program_id(0)
+        pid_c = tl.program_id(1)
+        offs_o = pid_o * BLOCK_O + tl.arange(0, BLOCK_O)
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_o = offs_o < C_out
+        mask_c = offs_c < C_in
+
+        acc = tl.zeros((BLOCK_O, BLOCK_C), dtype=tl.float32)
+        for b0 in range(0, B, BLOCK_B):
+            offs_b = b0 + tl.arange(0, BLOCK_B)
+            mask_b = offs_b < B
+            do_base = dO_ptr + (offs_b[None, :] * C_out + offs_o[:, None]) * 3
+            x_base = X_ptr + (offs_b[:, None] * C_in + offs_c[None, :]) * 9
+            mask_ob = mask_o[:, None] & mask_b[None, :]
+            mask_bc = mask_b[:, None] & mask_c[None, :]
+
+            d0 = tl.load(do_base + 0, mask=mask_ob, other=0.0)
+            c0 = tl.load(x_base + 5, mask=mask_bc, other=0.0) - tl.load(x_base + 7, mask=mask_bc, other=0.0)
+            acc = tl.dot(d0, c0, acc=acc, allow_tf32=ALLOW_TF32)
+
+            d1 = tl.load(do_base + 1, mask=mask_ob, other=0.0)
+            c1 = tl.load(x_base + 6, mask=mask_bc, other=0.0) - tl.load(x_base + 2, mask=mask_bc, other=0.0)
+            acc = tl.dot(d1, c1, acc=acc, allow_tf32=ALLOW_TF32)
+
+            d2 = tl.load(do_base + 2, mask=mask_ob, other=0.0)
+            c2 = tl.load(x_base + 1, mask=mask_bc, other=0.0) - tl.load(x_base + 3, mask=mask_bc, other=0.0)
+            acc = tl.dot(d2, c2, acc=acc, allow_tf32=ALLOW_TF32)
+
+        tl.store(
+            dW_ptr + offs_o[:, None] * C_in + offs_c[None, :],
+            acc.to(dW_ptr.dtype.element_ty),
+            mask=mask_o[:, None] & mask_c[None, :],
+        )
+
+    @triton.jit
     def _brauer_2_2_fwd_kernel(
         X_ptr,
         Tr_ptr,
@@ -870,6 +918,34 @@ if HAS_TRITON:
     ) -> torch.Tensor:
         return torch.empty((grad_out.shape[0], w.shape[1], 3, 3), device=grad_out.device, dtype=grad_out.dtype)
 
+    @torch.library.custom_op("planar_eq::triton_cross_2_1_bwd_w", mutates_args=())
+    def _op_cross_2_1_bwd_w(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        w_dtype: torch.dtype,
+        allow_tf32: bool = False,
+    ) -> torch.Tensor:
+        B, C_out = grad_out.shape[0], grad_out.shape[1]
+        C_in = x.shape[1]
+        doc = grad_out.contiguous()
+        xc = x.contiguous()
+        dw = torch.empty((C_out, C_in), device=xc.device, dtype=w_dtype)
+        block_o, block_c, block_b = 32, 32, 32
+        grid = (triton.cdiv(C_out, block_o), triton.cdiv(C_in, block_c))
+        _cross_2_1_bwd_w_kernel[grid](
+            doc, xc, dw, B, C_in, C_out, allow_tf32, block_o, block_c, block_b
+        )
+        return dw
+
+    @_op_cross_2_1_bwd_w.register_fake
+    def _fake_cross_2_1_bwd_w(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        w_dtype: torch.dtype,
+        allow_tf32: bool = False,
+    ) -> torch.Tensor:
+        return torch.empty((grad_out.shape[1], x.shape[1]), device=x.device, dtype=w_dtype)
+
     def _cross_2_1_setup(ctx, inputs, output):
         x, w, allow_tf32 = inputs
         ctx.save_for_backward(x, w)
@@ -877,27 +953,8 @@ if HAS_TRITON:
 
     def _cross_2_1_bwd(ctx, grad_out: torch.Tensor):
         x, w = ctx.saved_tensors
-        dx = dw = None
-        if ctx.needs_input_grad[0]:
-            dx = _op_cross_2_1_bwd_x(grad_out, w)
-        if ctx.needs_input_grad[1]:
-            xf = x.reshape(x.shape[0], x.shape[1], 9)
-            do = grad_out
-            c0 = xf[..., 5] - xf[..., 7]
-            c1 = xf[..., 6] - xf[..., 2]
-            c2 = xf[..., 1] - xf[..., 3]
-            if do.dtype == torch.float32 and c0.dtype == torch.float32:
-                dw = (
-                    torch.matmul(do[..., 0].t(), c0)
-                    + torch.matmul(do[..., 1].t(), c1)
-                    + torch.matmul(do[..., 2].t(), c2)
-                ).to(w.dtype)
-            else:
-                dw = (
-                    torch.matmul(do[..., 0].float().t(), c0.float())
-                    + torch.matmul(do[..., 1].float().t(), c1.float())
-                    + torch.matmul(do[..., 2].float().t(), c2.float())
-                ).to(w.dtype)
+        dx = _op_cross_2_1_bwd_x(grad_out, w) if ctx.needs_input_grad[0] else None
+        dw = _op_cross_2_1_bwd_w(grad_out, x, w.dtype, ctx.allow_tf32) if ctx.needs_input_grad[1] else None
         return dx, dw, None
 
     _op_cross_2_1.register_autograd(_cross_2_1_bwd, setup_context=_cross_2_1_setup)
