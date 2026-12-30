@@ -43,7 +43,7 @@ y = layer(x)  # (8, 16, 3, 3), strictly O(3)-equivariant
 
 ## Licensing (Open Community Edition & Commercial License)
 
-This repository is planned for dual licensing:
+`planar-equivariance-core` is **dual-licensed** (`AGPL-3.0-only OR Commercial`):
 
-- **Community Edition:** Open-source terms (finalize exact license text in `LICENSE` before public launch).
-- **Commercial Edition:** See [`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md) for enterprise licensing, support, and commercial deployment terms.
+- **Community Edition (`AGPL-3.0-only`):** Free and open source for academic research, personal projects, and AGPL-compatible open-source software. See [`LICENSE`](LICENSE).
+- **Commercial Edition:** Required for closed-source, proprietary, or commercial products and network services that cannot comply with AGPL-3.0 copyleft obligations. See [`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md).

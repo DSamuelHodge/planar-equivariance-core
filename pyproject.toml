@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Matrix-free equivariant tensor engine for O(n), SO(n), Sp(n), and S_n using Pearce-Crump diagrammatic factorization with fused Triton CUDA kernels."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "Dual-Licensed: Community Edition / Commercial License (see LICENSE and COMMERCIAL_LICENSE.md)"}
+license = {text = "AGPL-3.0-only OR Commercial"}
 keywords = [
     "equivariance",
     "geometric-deep-learning",
