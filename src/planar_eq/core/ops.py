@@ -303,17 +303,11 @@ def _apply_classical_matrix_free(
     # Block 3: Contract bottom_pairs (right-most 2r spatial axes)
     if p.num_bottom_pairs > 0:
         if group_key == "spn":
-            if symp_j is None:
-                # Exact O(m) contraction with canonical J = [[0, I_m], [-I_m, 0]]
-                m = dim_n // 2
-                for _ in range(p.num_bottom_pairs):
-                    h = (
-                        h.diagonal(offset=m, dim1=-2, dim2=-1)
-                        - h.diagonal(offset=-m, dim1=-2, dim2=-1)
-                    ).sum(dim=-1)
-            else:
-                for _ in range(p.num_bottom_pairs):
-                    h = (h * symp_j).sum(dim=(-2, -1))
+            J = symp_j if symp_j is not None else symplectic_form(dim_n, device=h.device, dtype=h.dtype)
+            J_flat = J.reshape(-1)
+            n2 = dim_n * dim_n
+            for _ in range(p.num_bottom_pairs):
+                h = torch.matmul(h.reshape(*h.shape[:-2], n2), J_flat)
         else:
             # O(n)/SO(n): zero-copy strided diagonal trace (no matmul, no .contiguous())
             for _ in range(p.num_bottom_pairs):
@@ -596,22 +590,45 @@ def _voigt_eye_sym_cached(
     return _build_voigt_eye_sym(n, _make_device(device_type, device_index), dtype)
 
 
-def _sym6_delta_tensor(I: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
-    """Compute sym_6(I ⊗ A)_{ijkl} from a single broadcast multiply + 5 zero-copy views."""
-    n = I.shape[-1]
-    base = I.view(*((1,) * (A.ndim - 2)), n, n, 1, 1) * A.unsqueeze(-3).unsqueeze(-3)
-    d = base.ndim
-    p = tuple(range(d - 4))
-    a, b, c, e = d - 4, d - 3, d - 2, d - 1
-    # base[..., i, j, k, l] = I_{ij} A_{kl}
+@torch.library.custom_op("planar_eq::sym6_delta_tensor", mutates_args=())
+def _sym6_delta_tensor_op(A: torch.Tensor) -> torch.Tensor:
+    """Single-allocation O(n^3) scatter of sym_6(delta ⊗ A)_{ijkl} (zero 6x n^4 intermediates)."""
+    n = A.shape[-1]
+    out = torch.zeros(*A.shape[:-2], n, n, n, n, device=A.device, dtype=A.dtype)
+    Au = A.unsqueeze(-1)
+    out.diagonal(dim1=-4, dim2=-3).add_(Au)
+    out.diagonal(dim1=-4, dim2=-2).add_(Au)
+    out.diagonal(dim1=-4, dim2=-1).add_(Au)
+    out.diagonal(dim1=-3, dim2=-2).add_(Au)
+    out.diagonal(dim1=-3, dim2=-1).add_(Au)
+    out.diagonal(dim1=-2, dim2=-1).add_(Au)
+    return out
+
+
+@_sym6_delta_tensor_op.register_fake
+def _sym6_delta_tensor_fake(A: torch.Tensor) -> torch.Tensor:
+    n = A.shape[-1]
+    return torch.empty(*A.shape[:-2], n, n, n, n, device=A.device, dtype=A.dtype)
+
+
+def _sym6_delta_tensor_bwd(ctx, grad_out: torch.Tensor) -> torch.Tensor:
+    """Exact 6-trace adjoint of sym_6(delta ⊗ A)."""
     return (
-        base
-        + base.permute(*p, a, c, b, e)  # I_{ik} A_{jl}
-        + base.permute(*p, a, c, e, b)  # I_{il} A_{jk}
-        + base.permute(*p, c, a, b, e)  # I_{jk} A_{il}
-        + base.permute(*p, c, a, e, b)  # I_{jl} A_{ik}
-        + base.permute(*p, c, e, a, b)  # I_{kl} A_{ij}
+        grad_out.diagonal(dim1=-4, dim2=-3).sum(dim=-1)
+        + grad_out.diagonal(dim1=-4, dim2=-2).sum(dim=-1)
+        + grad_out.diagonal(dim1=-4, dim2=-1).sum(dim=-1)
+        + grad_out.diagonal(dim1=-3, dim2=-2).sum(dim=-1)
+        + grad_out.diagonal(dim1=-3, dim2=-1).sum(dim=-1)
+        + grad_out.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
     )
+
+
+_sym6_delta_tensor_op.register_autograd(_sym6_delta_tensor_bwd)
+
+
+def _sym6_delta_tensor(A: torch.Tensor) -> torch.Tensor:
+    """Compute sym_6(delta ⊗ A)_{ijkl} via single-allocation diagonal scatter (exact adjoint bwd)."""
+    return _sym6_delta_tensor_op(A)
 
 
 def decompose_stf_rank4(
@@ -638,7 +655,7 @@ def decompose_stf_rank4(
     sym3_dd = _get_sym3_dd(n, t.device, t.dtype)
     S_0 = (s / float(n * (n + 2))).reshape(*s.shape, 1, 1, 1, 1) * sym3_dd
 
-    S_2 = _sym6_delta_tensor(I, A_stf) / float(n + 4)
+    S_2 = _sym6_delta_tensor(A_stf) / float(n + 4)
     S_4 = S - S_2 - S_0
     return S_0, S_2, S_4
 
@@ -676,12 +693,11 @@ def unit_vector_stf4(
         u_i u_j u_k u_l - (1/7) sym_6(delta_{ij} u_k u_l) + (1/35) sym_3(delta_{ij} delta_{kl}).
     """
     n = u.shape[-1]
-    I = _get_eye(n, u.device, u.dtype, eye=eye)
     r2 = (u * u).sum(dim=-1)  # (...)
     uu = u.unsqueeze(-1) * u.unsqueeze(-2)
     uuuu = uu.unsqueeze(-1).unsqueeze(-1) * uu.unsqueeze(-3).unsqueeze(-3)
 
-    sym6_duu = _sym6_delta_tensor(I, uu)
+    sym6_duu = _sym6_delta_tensor(uu)
     sym3_dd = _get_sym3_dd(n, u.device, u.dtype)
 
     c2 = (r2 / float(n + 4)).reshape(*r2.shape, 1, 1, 1, 1)
