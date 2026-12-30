@@ -479,30 +479,39 @@ def _induced_packed_operators_f64(
     return stacked, is_scalar_id, id_scale
 
 
+def _choose_chunk_r(B: int, C: int, R: int, D: int, elem_bytes: int) -> int:
+    """Choose operator chunk size balancing batched-GEMM throughput against bounded scratch VRAM."""
+    per_r = max(1, B * C * D * elem_bytes)
+    # Keep transient scratch <= ~4 MB while batching all R into 1 GEMM when small (e.g. 3D Voigt)
+    budget = 4 * 1024 * 1024
+    return max(1, min(R, budget // per_r))
+
+
 @torch.library.custom_op("planar_eq::packed_sym_linear", mutates_args=())
 def _packed_sym_linear_op(
     x: torch.Tensor,
     weight: torch.Tensor,
     ops_t: torch.Tensor,
 ) -> torch.Tensor:
-    """Memory-efficient packed symmetric linear op: Y = sum_r (W_r @ X) @ D_r.
+    """Memory-efficient chunked-GEMM packed symmetric linear op: Y = sum_r (W_r @ X) @ D_r.
 
-    Avoids saving the R-expanded `(B, C_in, R, D_out)` intermediate for backward,
-    reducing peak training VRAM by ~R-fold (e.g. ~7x on Voigt->Voigt at n=8) while
-    staying 100% `torch.compile(fullgraph=True)`-safe.
+    Batches `chunk_r` operators per BLAS GEMM for high throughput while never saving the
+    R-expanded `(B, C_in, R, D_out)` intermediate for backward, delivering both multi-fold
+    speedup and multi-fold VRAM reduction. 100% `torch.compile(fullgraph=True)`-safe.
     """
     R, C_out, C_in = weight.shape
     B, _, D_in = x.shape
     D_out = ops_t.shape[2]
+    chunk_r = _choose_chunk_r(B, C_in, R, D_out, x.element_size())
+
     out = x.new_zeros((B, C_out, D_out))
-    for r in range(R):
-        # Contract along whichever side is smaller first (C_in vs C_out)
-        if C_in <= C_out:
-            t = torch.matmul(x, ops_t[r])  # (B, C_in, D_out)
-            out.add_(torch.matmul(weight[r], t))
-        else:
-            t = torch.matmul(weight[r], x)  # (B, C_out, D_in)
-            out.add_(torch.matmul(t, ops_t[r]))
+    for r0 in range(0, R, chunk_r):
+        r1 = min(r0 + chunk_r, R)
+        cr = r1 - r0
+        ops_c = ops_t[r0:r1].permute(1, 0, 2).reshape(D_in, cr * D_out)
+        h = torch.matmul(x, ops_c).reshape(B, C_in, cr, D_out).transpose(1, 2).reshape(B, cr * C_in, D_out)
+        w_c = weight[r0:r1].permute(1, 0, 2).reshape(C_out, cr * C_in)
+        out.add_(torch.matmul(w_c, h))
     return out
 
 
@@ -532,24 +541,29 @@ def _packed_sym_linear_bwd_op(
     R, C_out, C_in = weight.shape
     B, _, D_in = x.shape
     D_out = ops_t.shape[2]
+    chunk_r = _choose_chunk_r(B, max(C_in, C_out), R, max(D_in, D_out), x.element_size())
 
     dx = x.new_zeros((B, C_in, D_in)) if need_x else x.new_empty((0,))
     dw = torch.empty((R, C_out, C_in), device=weight.device, dtype=weight.dtype) if need_w else weight.new_empty((0,))
 
     if need_w:
         go_2d = grad_out.transpose(0, 1).reshape(C_out, B * D_out)
-    for r in range(R):
-        op_r = ops_t[r]  # (D_in, D_out)
+
+    for r0 in range(0, R, chunk_r):
+        r1 = min(r0 + chunk_r, R)
+        cr = r1 - r0
         if need_x:
-            if C_out <= C_in:
-                gt = torch.matmul(grad_out, op_r.t())
-                dx.add_(torch.matmul(weight[r].t(), gt))
-            else:
-                gt = torch.matmul(weight[r].t(), grad_out)
-                dx.add_(torch.matmul(gt, op_r.t()))
+            # gt: (B, cr * C_in, D_out) = (cr * C_in, C_out) @ (B, C_out, D_out)
+            wt_c = weight[r0:r1].permute(0, 2, 1).reshape(cr * C_in, C_out)
+            gt = torch.matmul(wt_c, grad_out).reshape(B, cr, C_in, D_out).transpose(1, 2).reshape(B, C_in, cr * D_out)
+            ops_t_c = ops_t[r0:r1].permute(0, 2, 1).reshape(cr * D_out, D_in)
+            dx.add_(torch.matmul(gt, ops_t_c))
         if need_w:
-            t = torch.matmul(x, op_r)
-            dw[r] = torch.matmul(go_2d, t.transpose(0, 1).reshape(C_in, B * D_out).t()).to(weight.dtype)
+            ops_c = ops_t[r0:r1].permute(1, 0, 2).reshape(D_in, cr * D_out)
+            h = torch.matmul(x, ops_c).reshape(B, C_in, cr, D_out)
+            # (C_out, B*D_out) @ (B*D_out, cr*C_in) -> (C_out, cr, C_in) -> (cr, C_out, C_in)
+            h_2d = h.permute(2, 1, 0, 3).reshape(cr * C_in, B * D_out)
+            dw[r0:r1] = torch.matmul(go_2d, h_2d.t()).reshape(C_out, cr, C_in).permute(1, 0, 2).to(weight.dtype)
     return dx, dw
 
 

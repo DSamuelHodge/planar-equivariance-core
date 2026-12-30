@@ -433,17 +433,21 @@ class MatrixFreePlanarLinear(nn.Module):
                 sf_name = f"_rb_sfwd_{buf_id}"
                 si_name = f"_rb_sinv_{buf_id}"
                 g_name = None
+                gi_name = None
                 if n_sp <= 4096:
                     base_grid = torch.arange(n_sp, dtype=torch.long).reshape((n,) * 4)
                     gather_tbl = torch.stack([base_grid.permute(*perm).reshape(-1) for perm in perms_4], dim=0)
+                    gather_inv = torch.argsort(gather_tbl, dim=-1).contiguous()
                     g_name = f"_rb_gath_{buf_id}"
+                    gi_name = f"_rb_ginv_{buf_id}"
                     self.register_buffer(g_name, gather_tbl, persistent=False)
+                    self.register_buffer(gi_name, gather_inv, persistent=False)
                 buf_id += 1
                 self.register_buffer(w_name, w_idx, persistent=False)
                 self.register_buffer(s_name, w_sign, persistent=False)
                 self.register_buffer(sf_name, s_fwd, persistent=False)
                 self.register_buffer(si_name, s_inv, persistent=False)
-                plans.append(("full_perm_gather_4", r_d, c_d, w_name, s_name, sf_name, si_name, g_name, perms_4))
+                plans.append(("full_perm_gather_4", r_d, c_d, w_name, s_name, sf_name, si_name, g_name, gi_name, perms_4))
                 continue
 
             if r_d == l and c_d == 0 and n_sp <= 4096:
@@ -730,7 +734,7 @@ class MatrixFreePlanarLinear(nn.Module):
         n2, n4 = n * n, n ** 4
         xf = x.reshape(B, C_in, n4)
 
-        _, _, _, w_name, s_name, sf_name, si_name, g_name, _ = p2
+        _, _, _, w_name, s_name, sf_name, si_name, g_name, gi_name, _ = p2
         w_idx = getattr(self, w_name)
         w_sgn = getattr(self, s_name).to(dtype=x.dtype)
         w_base = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
@@ -761,8 +765,13 @@ class MatrixFreePlanarLinear(nn.Module):
                 xf, W_g, g_tbl, W0, self._f44_us0, W2, self._f44_us1, cg1, V0, M0, V2, M2
             )
 
-        # Training & general-n path: zero-table strided Triton FPG4 + arithmetic trace4/cup4
-        base_out = triton_full_perm_gather_rank4(xf, W_g, getattr(self, sf_name), getattr(self, si_name), n)
+        # Training & general-n path:
+        #   - n <= 8 (n^4 <= 4096): zero-division gather-table FPG (fastest, <= 786 KB table)
+        #   - n >  8 (n^4 >  4096): zero-table stride-based FPG4 (384-byte stride table, scales to n=16+)
+        if g_name is not None:
+            base_out = triton_full_perm_gather(xf, W_g, getattr(self, g_name), getattr(self, gi_name))
+        else:
+            base_out = triton_full_perm_gather_rank4(xf, W_g, getattr(self, sf_name), getattr(self, si_name), n)
         use_cu4 = (n == 3) and g_name is not None and can_use_cuda_ext(x)
         if use_cu4:
             h_r2, h_r0 = cuda_trace4_n3(xf, getattr(self, g_name))
@@ -817,20 +826,25 @@ class MatrixFreePlanarLinear(nn.Module):
         for plan in self._rank_plans:
             kind = plan[0]
             if kind == "full_perm_gather_4":
-                _, r_d, _, w_name, s_name, sf_name, si_name, g_name, perms_4 = plan
+                _, r_d, _, w_name, s_name, sf_name, si_name, g_name, gi_name, perms_4 = plan
                 w_idx = getattr(self, w_name)
                 w_sign = getattr(self, s_name).to(dtype=x.dtype)
                 G = w_idx.shape[0]
                 n_sp = n ** 4
                 W_g = w_base[w_idx] * w_sign.view(G, 1, 1)
                 if can_use_triton_fpg(x):
-                    ym = triton_full_perm_gather_rank4(
-                        x.reshape(B, C_in, n_sp),
-                        W_g,
-                        getattr(self, sf_name),
-                        getattr(self, si_name),
-                        n,
-                    ).reshape(out_shape)
+                    if g_name is not None:
+                        ym = triton_full_perm_gather(
+                            x.reshape(B, C_in, n_sp), W_g, getattr(self, g_name), getattr(self, gi_name)
+                        ).reshape(out_shape)
+                    else:
+                        ym = triton_full_perm_gather_rank4(
+                            x.reshape(B, C_in, n_sp),
+                            W_g,
+                            getattr(self, sf_name),
+                            getattr(self, si_name),
+                            n,
+                        ).reshape(out_shape)
                 elif g_name is not None:
                     g_tbl = getattr(self, g_name)
                     Y = torch.matmul(
