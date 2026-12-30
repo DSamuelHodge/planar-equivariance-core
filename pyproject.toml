@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "planar-equivariance-core"
+version = "0.1.0"
+description = "Matrix-free equivariant tensor engine for O(n), SO(n), Sp(n), and S_n using Pearce-Crump diagrammatic factorization with fused Triton CUDA kernels."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Dual-Licensed: Community Edition / Commercial License (see LICENSE and COMMERCIAL_LICENSE.md)"}
+keywords = [
+    "equivariance",
+    "geometric-deep-learning",
+    "diagrammatic-algebra",
+    "brauer-algebra",
+    "triton",
+    "pytorch",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.24",
+]
+
+[project.urls]
+Homepage = "https://github.com/DSamuelHodge/planar-equivariance-core"
+Repository = "https://github.com/DSamuelHodge/planar-equivariance-core"
+Issues = "https://github.com/DSamuelHodge/planar-equivariance-core/issues"
+
+[project.optional-dependencies]
+triton = [
+    "triton>=2.2",
+]
+dev = [
+    "pytest>=7.4",
+]
+export = [
+    "onnx>=1.15",
+    "onnxruntime>=1.16",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/planar_eq"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
