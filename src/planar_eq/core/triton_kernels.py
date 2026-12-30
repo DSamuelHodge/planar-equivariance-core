@@ -84,10 +84,14 @@ if HAS_TRITON:
         BLOCK_P: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
-        """Fused permutation-gather + channel matmul without (B, G, C_out, n^l) buffer."""
-        pid_b = tl.program_id(0)
+        """Fused permutation-gather + channel matmul without (B, G, C_out, n^l) buffer.
+
+        Grid order ``(P, O, B)`` keeps concurrent SMs on the same batch slice ``x[b]``
+        so scattered ``p_idx`` gathers stay L2-resident at high ``n``.
+        """
+        pid_p = tl.program_id(0)
         pid_o = tl.program_id(1)
-        pid_p = tl.program_id(2)
+        pid_b = tl.program_id(2)
 
         offs_o = pid_o * BLOCK_O + tl.arange(0, BLOCK_O)
         offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -139,10 +143,14 @@ if HAS_TRITON:
         BLOCK_P: tl.constexpr,
         BLOCK_O: tl.constexpr,
     ):
-        """Fused backward pass w.r.t. input tensor X using inverse permutation table."""
-        pid_b = tl.program_id(0)
+        """Fused backward pass w.r.t. input tensor X using inverse permutation table.
+
+        Grid order ``(P, C, B)`` keeps concurrent SMs on the same batch slice ``dO[b]``
+        so scattered ``p_inv`` gathers stay L2-resident at high ``n``.
+        """
+        pid_p = tl.program_id(0)
         pid_c = tl.program_id(1)
-        pid_p = tl.program_id(2)
+        pid_b = tl.program_id(2)
 
         offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
         offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -269,11 +277,11 @@ if HAS_TRITON:
         BLOCK_P: tl.constexpr,
     ):
         """Parallel extraction of all 6 single-traces (B, 6, C_in, n^2) with coalesced stores."""
-        pid_bu = tl.program_id(0)
+        pid_p = tl.program_id(0)
+        pid_c = tl.program_id(1)
+        pid_bu = tl.program_id(2)
         pid_b = pid_bu // 6
         u = pid_bu % 6
-        pid_c = tl.program_id(1)
-        pid_p = tl.program_id(2)
 
         offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
         offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -314,9 +322,9 @@ if HAS_TRITON:
         BLOCK_P: tl.constexpr,
     ):
         """Parallel fused accumulation of 6 single-cups + 3 double-cups along contiguous n^4."""
-        pid_b = tl.program_id(0)
+        pid_p = tl.program_id(0)
         pid_o = tl.program_id(1)
-        pid_p = tl.program_id(2)
+        pid_b = tl.program_id(2)
 
         offs_o = pid_o * BLOCK_O + tl.arange(0, BLOCK_O)
         offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -426,9 +434,9 @@ if HAS_TRITON:
         wc = w_g.contiguous()
         out = torch.empty((B, C_out, n_sp), device=xc.device, dtype=xc.dtype)
         grid = lambda meta: (
-            B,
-            triton.cdiv(C_out, meta["BLOCK_O"]),
             triton.cdiv(n_sp, meta["BLOCK_P"]),
+            triton.cdiv(C_out, meta["BLOCK_O"]),
+            B,
         )
         _fpg_fwd_kernel[grid](
             xc, wc, g_tbl.contiguous(), out, B, C_in, C_out, n_sp, G, ALLOW_TF32=allow_tf32
@@ -458,9 +466,9 @@ if HAS_TRITON:
         wc = w_g.contiguous()
         dx = torch.empty((B, C_in, n_sp), device=doc.device, dtype=doc.dtype)
         grid = lambda meta: (
-            B,
-            triton.cdiv(C_in, meta["BLOCK_C"]),
             triton.cdiv(n_sp, meta["BLOCK_P"]),
+            triton.cdiv(C_in, meta["BLOCK_C"]),
+            B,
         )
         _fpg_bwd_x_kernel[grid](
             doc, wc, g_tbl_inv.contiguous(), dx, B, C_in, C_out, n_sp, G, ALLOW_TF32=allow_tf32
@@ -566,7 +574,7 @@ if HAS_TRITON:
         xc = x_flat.contiguous()
         h_r2 = torch.empty((B, 6, C_in, n2), device=xc.device, dtype=xc.dtype)
         block_c, block_p = 32, 32
-        grid = (B * 6, triton.cdiv(C_in, block_c), triton.cdiv(n2, block_p))
+        grid = (triton.cdiv(n2, block_p), triton.cdiv(C_in, block_c), B * 6)
         _trace4_r2_kernel[grid](xc, r2_tbl.contiguous(), h_r2, C_in, n, n2, n4, block_c, block_p)
         # Deterministic fp32 diagonal reduction of the first 3 single-traces -> 3 double-traces
         h_r0 = (
@@ -604,7 +612,7 @@ if HAS_TRITON:
         n3 = n2 * n
         out = base_out.clone().contiguous()
         block_o, block_p = 32, 64
-        grid = (B, triton.cdiv(C_out, block_o), triton.cdiv(n4, block_p))
+        grid = (triton.cdiv(n4, block_p), triton.cdiv(C_out, block_o), B)
         _cup_accum_44_kernel[grid](
             out,
             y_r2.contiguous(),
