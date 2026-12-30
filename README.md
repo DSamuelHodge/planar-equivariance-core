@@ -1,17 +1,6 @@
 # planar-equivariance-core
 
-Matrix-free equivariant tensor engine for `O(n)`, `SO(n)`, `Sp(n)`, and `S_n` in PyTorch, powered by Pearce–Crump diagrammatic factorization and fused Triton GPU kernels.
-
-## Highlights
-
-- **Zero domain bloat:** Pure equivariant tensor algebra (`diagrams`, `ops`, `layers`, `geometry`, `export`) with only `torch` and `numpy` as required dependencies.
-- **Fused Triton GPU engine (`triton_kernels.py`):**
-  - Zero-intermediate `full_perm_gather` (`O(3) 4→4`: **3.5× faster, 21× less VRAM** on Tesla T4; split-B parallel backward).
-  - Direct-launch coalesced `Trace_4` / `Cup_4` exact adjoints (**21×** / **86×** vs. serial-`n⁴` at `n=8`).
-  - Fused `SO(3) 2→1` (`cross_2_1`) and general-`n` `O(n) 2→2` (`brauer_2_2`) with exact autograd.
-  - `torch.compile(fullgraph=True)`-safe via `torch.library.custom_op` + `.register_fake` + `.register_autograd`.
-  - Mixed-precision support (`float32`, `float16`, `bfloat16`) with `fp32` accumulation and opt-in `allow_tf32`.
-- **Optional legacy `nvcc` backend (`cuda_kernels.py`):** Retained as a `[LEGACY / OPTIONAL]` `no_grad` fast path for hardcoded `n=3` `float32` inference.
+A matrix-free equivariant tensor engine based on Pearce-Crump's diagrammatic factorization (sigma_in -> planar_mult -> sigma_out).
 
 ## Scaling Note
 
