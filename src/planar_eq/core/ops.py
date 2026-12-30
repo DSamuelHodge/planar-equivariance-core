@@ -134,16 +134,7 @@ def _apply_levi_civita_sparse(
         else:
             out_terms[top_idx] = term
 
-    # Build output by stacking along free_top axes (autograd-safe, no in-place writes!)
-    def _build_nested(depth: int, prefix: Tuple[int, ...]) -> torch.Tensor:
-        if depth == f_t:
-            val = out_terms.get(prefix)
-            if val is None:
-                return torch.zeros(base_shape, device=x.device, dtype=x.dtype)
-            return val
-        return torch.stack([_build_nested(depth + 1, prefix + (i,)) for i in range(dim_n)], dim=-1)
-
-    # _build_nested places free_top axes in reverse order (innermost first), so fix order
+    # Build flat list in row-major order and stack/reshape cleanly (autograd-safe, no in-place writes)
     if f_t == 1:
         return torch.stack(
             [
@@ -153,7 +144,6 @@ def _apply_levi_civita_sparse(
             dim=-1,
         )
 
-    # Build flat list in row-major order and stack/reshape cleanly
     def _iter_tuples(depth: int):
         if depth == 0:
             yield ()
@@ -465,6 +455,35 @@ def project_stf_rank2(
     return t_stf
 
 
+@lru_cache(maxsize=32)
+def _sym3_dd_cached(
+    n: int,
+    device_type: str,
+    device_index: Optional[int],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    device = torch.device(device_type, device_index) if device_index is not None else torch.device(device_type)
+    I = torch.eye(n, device=device, dtype=dtype)
+    d = I.view(n, n, 1, 1) * I.view(1, 1, n, n)
+    return d + d.permute(0, 2, 1, 3) + d.permute(0, 3, 2, 1)
+
+
+def _sym6_delta_tensor(I: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
+    """Compute sym_6(I ⊗ A)_{ijkl} from a single broadcast multiply + 5 zero-copy views."""
+    n = I.shape[-1]
+    base = I.view(*((1,) * (A.ndim - 2)), n, n, 1, 1) * A.unsqueeze(-3).unsqueeze(-3)
+    p = tuple(range(base.ndim - 4))
+    # base[..., i, j, k, l] = I_{ij} A_{kl}
+    return (
+        base
+        + base.permute(*p, base.ndim - 4, base.ndim - 2, base.ndim - 3, base.ndim - 1)  # I_{ik} A_{jl}
+        + base.permute(*p, base.ndim - 4, base.ndim - 2, base.ndim - 1, base.ndim - 3)  # I_{il} A_{jk}
+        + base.permute(*p, base.ndim - 2, base.ndim - 4, base.ndim - 3, base.ndim - 1)  # I_{jk} A_{il}
+        + base.permute(*p, base.ndim - 2, base.ndim - 4, base.ndim - 1, base.ndim - 3)  # I_{jl} A_{ik}
+        + base.permute(*p, base.ndim - 2, base.ndim - 1, base.ndim - 4, base.ndim - 3)  # I_{kl} A_{ij}
+    )
+
+
 def decompose_stf_rank4(
     t: torch.Tensor,
     eye: Optional[torch.Tensor] = None,
@@ -486,24 +505,10 @@ def decompose_stf_rank4(
     s = A.diagonal(dim1=-2, dim2=-1).sum(dim=-1)  # (...)
     A_stf = A - (s / float(n)).unsqueeze(-1).unsqueeze(-1) * I
 
-    # sym_3(delta ⊗ delta)_{ijkl}
-    sym3_dd = (
-        torch.einsum("ij,kl->ijkl", I, I)
-        + torch.einsum("ik,jl->ijkl", I, I)
-        + torch.einsum("il,jk->ijkl", I, I)
-    )
+    sym3_dd = _sym3_dd_cached(n, t.device.type, t.device.index, t.dtype)
     S_0 = (s / float(n * (n + 2))).reshape(*s.shape, 1, 1, 1, 1) * sym3_dd
 
-    # sym_6(delta ⊗ A_stf)_{ijkl}
-    sym6_dA = (
-        torch.einsum("ij,...kl->...ijkl", I, A_stf)
-        + torch.einsum("ik,...jl->...ijkl", I, A_stf)
-        + torch.einsum("il,...jk->...ijkl", I, A_stf)
-        + torch.einsum("jk,...il->...ijkl", I, A_stf)
-        + torch.einsum("jl,...ik->...ijkl", I, A_stf)
-        + torch.einsum("kl,...ij->...ijkl", I, A_stf)
-    )
-    S_2 = sym6_dA / float(n + 4)
+    S_2 = _sym6_delta_tensor(I, A_stf) / float(n + 4)
     S_4 = S - S_2 - S_0
     return S_0, S_2, S_4
 
@@ -525,7 +530,7 @@ def unit_vector_stf2(
     n = u.shape[-1]
     I = eye if eye is not None else torch.eye(n, device=u.device, dtype=u.dtype)
     r2 = (u * u).sum(dim=-1)
-    return torch.einsum("...i,...j->...ij", u, u) - (r2 / float(n)).unsqueeze(-1).unsqueeze(-1) * I
+    return u.unsqueeze(-1) * u.unsqueeze(-2) - (r2 / float(n)).unsqueeze(-1).unsqueeze(-1) * I
 
 
 def unit_vector_stf4(
@@ -543,22 +548,11 @@ def unit_vector_stf4(
     n = u.shape[-1]
     I = eye if eye is not None else torch.eye(n, device=u.device, dtype=u.dtype)
     r2 = (u * u).sum(dim=-1)  # (...)
-    uu = torch.einsum("...i,...j->...ij", u, u)
-    uuuu = torch.einsum("...ij,...kl->...ijkl", uu, uu)
+    uu = u.unsqueeze(-1) * u.unsqueeze(-2)
+    uuuu = uu.unsqueeze(-1).unsqueeze(-1) * uu.unsqueeze(-3).unsqueeze(-3)
 
-    sym6_duu = (
-        torch.einsum("ij,...kl->...ijkl", I, uu)
-        + torch.einsum("ik,...jl->...ijkl", I, uu)
-        + torch.einsum("il,...jk->...ijkl", I, uu)
-        + torch.einsum("jk,...il->...ijkl", I, uu)
-        + torch.einsum("jl,...ik->...ijkl", I, uu)
-        + torch.einsum("kl,...ij->...ijkl", I, uu)
-    )
-    sym3_dd = (
-        torch.einsum("ij,kl->ijkl", I, I)
-        + torch.einsum("ik,jl->ijkl", I, I)
-        + torch.einsum("il,jk->ijkl", I, I)
-    )
+    sym6_duu = _sym6_delta_tensor(I, uu)
+    sym3_dd = _sym3_dd_cached(n, u.device.type, u.device.index, u.dtype)
 
     c2 = (r2 / float(n + 4)).reshape(*r2.shape, 1, 1, 1, 1)
     c0 = ((r2 * r2) / float((n + 2) * (n + 4))).reshape(*r2.shape, 1, 1, 1, 1)
@@ -580,11 +574,12 @@ def voigt_psd_square(
     guaranteeing a positive semi-definite 6x6 Voigt stiffness matrix (Born stability) under
     arbitrary O(n) rotations and reflections.
     """
+    n = M.shape[-1]
     M_v = symmetrize_voigt(M)
-    C = torch.einsum("...ijpq,...pqkl->...ijkl", M_v, M_v)
+    M_mat = M_v.reshape(*M_v.shape[:-4], n * n, n * n)
+    C = torch.matmul(M_mat, M_mat).reshape_as(M_v)
     if eps != 0.0:
-        n = M.shape[-1]
         I = eye if eye is not None else torch.eye(n, device=M.device, dtype=M.dtype)
-        I_sym = 0.5 * (torch.einsum("ik,jl->ijkl", I, I) + torch.einsum("il,jk->ijkl", I, I))
+        I_sym = 0.5 * (I.view(n, 1, n, 1) * I.view(1, n, 1, n) + I.view(n, 1, 1, n) * I.view(1, n, n, 1))
         C = C + eps * I_sym
     return symmetrize_voigt(C)
