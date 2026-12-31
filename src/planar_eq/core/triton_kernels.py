@@ -2304,13 +2304,14 @@ if HAS_TRITON:
     ) -> torch.Tensor:
         return torch.empty_like(x)
 
-    def _spherical_dyt_setup(ctx, inputs, output):
-        x, alpha, gamma, eps = inputs
-        ctx.save_for_backward(x, alpha, gamma)
-        ctx.eps = eps
-
-    def _spherical_dyt_bwd(ctx, grad_out: torch.Tensor):
-        x, alpha, gamma = ctx.saved_tensors
+    @torch.library.custom_op("planar_eq::triton_spherical_dyt_bwd", mutates_args=())
+    def _op_spherical_dyt_bwd(
+        x: torch.Tensor,
+        grad_out: torch.Tensor,
+        alpha: torch.Tensor,
+        gamma: torch.Tensor,
+        eps: float = 1e-6,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         xc = x.contiguous()
         gc_t = grad_out.contiguous()
         B, C, P = xc.shape
@@ -2328,12 +2329,35 @@ if HAS_TRITON:
             dg_bc,
             C,
             P,
-            ctx.eps,
+            eps,
             block_p,
         )
-        da = da_bc.sum(dim=0).to(alpha.dtype) if ctx.needs_input_grad[1] else None
-        dg = dg_bc.sum(dim=0).to(gamma.dtype) if ctx.needs_input_grad[2] else None
-        return gx if ctx.needs_input_grad[0] else None, da, dg, None
+        return gx, da_bc.sum(dim=0).to(alpha.dtype), dg_bc.sum(dim=0).to(gamma.dtype)
+
+    @_op_spherical_dyt_bwd.register_fake
+    def _fake_spherical_dyt_bwd(
+        x: torch.Tensor,
+        grad_out: torch.Tensor,
+        alpha: torch.Tensor,
+        gamma: torch.Tensor,
+        eps: float = 1e-6,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return torch.empty_like(x), torch.empty_like(alpha), torch.empty_like(gamma)
+
+    def _spherical_dyt_setup(ctx, inputs, output):
+        x, alpha, gamma, eps = inputs
+        ctx.save_for_backward(x, alpha, gamma)
+        ctx.eps = eps
+
+    def _spherical_dyt_bwd(ctx, grad_out: torch.Tensor):
+        x, alpha, gamma = ctx.saved_tensors
+        gx, da, dg = _op_spherical_dyt_bwd(x, grad_out, alpha, gamma, ctx.eps)
+        return (
+            gx if ctx.needs_input_grad[0] else None,
+            da if ctx.needs_input_grad[1] else None,
+            dg if ctx.needs_input_grad[2] else None,
+            None,
+        )
 
     _op_spherical_dyt.register_autograd(_spherical_dyt_bwd, setup_context=_spherical_dyt_setup)
 
@@ -2656,6 +2680,52 @@ if HAS_TRITON:
         branches = 3 if (use_comm and not is_sn) else 2
         return torch.empty((B, num_shifts * branches * C, P), device=z1.device, dtype=z1.dtype)
 
+    @torch.library.custom_op("planar_eq::triton_clifford_interact_bwd", mutates_args=())
+    def _op_clifford_interact_bwd(
+        z1: torch.Tensor,
+        z2: torch.Tensor,
+        shifts: torch.Tensor,
+        grad_out: torch.Tensor,
+        is_diff: bool,
+        is_sn: bool,
+        use_comm: bool,
+        n: int,
+        scale: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        z1c = z1.contiguous()
+        z2c = z2.contiguous()
+        shc = shifts.contiguous()
+        gc_t = grad_out.contiguous()
+        B, C, P = z1c.shape
+        num_shifts = int(shc.numel())
+        gz1 = torch.empty_like(z1c)
+        gz2 = torch.empty_like(z2c)
+        if use_comm and not is_sn:
+            block_n = triton.next_power_of_2(n)
+            _clifford_interact_r2_bwd_kernel[(B * C,)](
+                z1c, z2c, shc, gc_t, gz1, gz2, C, n, num_shifts, is_diff, scale, block_n
+            )
+        else:
+            block_p = triton.next_power_of_2(P)
+            _clifford_interact_bwd_kernel[(B * C,)](
+                z1c, z2c, shc, gc_t, gz1, gz2, C, P, num_shifts, is_diff, is_sn, scale, block_p
+            )
+        return gz1, gz2
+
+    @_op_clifford_interact_bwd.register_fake
+    def _fake_clifford_interact_bwd(
+        z1: torch.Tensor,
+        z2: torch.Tensor,
+        shifts: torch.Tensor,
+        grad_out: torch.Tensor,
+        is_diff: bool,
+        is_sn: bool,
+        use_comm: bool,
+        n: int,
+        scale: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return torch.empty_like(z1), torch.empty_like(z2)
+
     def _clifford_interact_setup(ctx, inputs, output):
         z1, z2, shifts, is_diff, is_sn, use_comm, n, scale = inputs
         ctx.save_for_backward(z1, z2, shifts)
@@ -2667,24 +2737,9 @@ if HAS_TRITON:
 
     def _clifford_interact_bwd(ctx, grad_out: torch.Tensor):
         z1, z2, shifts = ctx.saved_tensors
-        z1c = z1.contiguous()
-        z2c = z2.contiguous()
-        shc = shifts.contiguous()
-        gc_t = grad_out.contiguous()
-        B, C, P = z1c.shape
-        num_shifts = int(shc.numel())
-        gz1 = torch.empty_like(z1c)
-        gz2 = torch.empty_like(z2c)
-        if ctx.use_comm and not ctx.is_sn:
-            block_n = triton.next_power_of_2(ctx.n)
-            _clifford_interact_r2_bwd_kernel[(B * C,)](
-                z1c, z2c, shc, gc_t, gz1, gz2, C, ctx.n, num_shifts, ctx.is_diff, ctx.scale, block_n
-            )
-        else:
-            block_p = triton.next_power_of_2(P)
-            _clifford_interact_bwd_kernel[(B * C,)](
-                z1c, z2c, shc, gc_t, gz1, gz2, C, P, num_shifts, ctx.is_diff, ctx.is_sn, ctx.scale, block_p
-            )
+        gz1, gz2 = _op_clifford_interact_bwd(
+            z1, z2, shifts, grad_out, ctx.is_diff, ctx.is_sn, ctx.use_comm, ctx.n, ctx.scale
+        )
         return (
             gz1 if ctx.needs_input_grad[0] else None,
             gz2 if ctx.needs_input_grad[1] else None,
