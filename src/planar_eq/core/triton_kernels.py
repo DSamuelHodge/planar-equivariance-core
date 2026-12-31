@@ -2202,6 +2202,502 @@ if HAS_TRITON:
 
     _op_brauer_2_2.register_autograd(_brauer_2_2_bwd, setup_context=_brauer_2_2_setup)
 
+    # ------------------------------------------------------------------
+    # 7. Fused SphericalDyT (Equivariant Dynamic Tanh on the Sphere)
+    # ------------------------------------------------------------------
+
+    @triton.jit
+    def _spherical_dyt_fwd_kernel(
+        X_ptr,
+        Alpha_ptr,
+        Gamma_ptr,
+        Out_ptr,
+        C,
+        P,
+        EPS: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+    ):
+        """Fused y = gamma_c * (tanh(alpha_c * ||x_{b,c}||_F) / ||x_{b,c}||_F) * x_{b,c}."""
+        pid = tl.program_id(0)
+        c = pid % C
+        base = pid * P
+        offs_p = tl.arange(0, BLOCK_P)
+        mask_p = offs_p < P
+
+        x = tl.load(X_ptr + base + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+        alpha = tl.load(Alpha_ptr + c).to(tl.float32)
+        gamma = tl.load(Gamma_ptr + c).to(tl.float32)
+
+        r = tl.sqrt(tl.sum(x * x, axis=0) + EPS)
+        t = 2.0 * tl.sigmoid(2.0 * alpha * r) - 1.0
+        kappa = gamma * t / r
+        y = kappa * x
+        tl.store(Out_ptr + base + offs_p, y.to(Out_ptr.dtype.element_ty), mask=mask_p)
+
+    @triton.jit
+    def _spherical_dyt_bwd_kernel(
+        X_ptr,
+        GradOut_ptr,
+        Alpha_ptr,
+        Gamma_ptr,
+        GradX_ptr,
+        GradAlphaBC_ptr,
+        GradGammaBC_ptr,
+        C,
+        P,
+        EPS: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+    ):
+        """Exact single-pass backward for SphericalDyT (atomic-free via per-(b,c) scalar output)."""
+        pid = tl.program_id(0)
+        c = pid % C
+        base = pid * P
+        offs_p = tl.arange(0, BLOCK_P)
+        mask_p = offs_p < P
+
+        x = tl.load(X_ptr + base + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+        g = tl.load(GradOut_ptr + base + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+        alpha = tl.load(Alpha_ptr + c).to(tl.float32)
+        gamma = tl.load(Gamma_ptr + c).to(tl.float32)
+
+        r = tl.sqrt(tl.sum(x * x, axis=0) + EPS)
+        d = tl.sum(g * x, axis=0)
+        t = 2.0 * tl.sigmoid(2.0 * alpha * r) - 1.0
+        sech2 = 1.0 - t * t
+        kappa = gamma * t / r
+        beta = gamma * (alpha * sech2 * r - t) / (r * r * r) * d
+
+        gx = kappa * g + beta * x
+        tl.store(GradX_ptr + base + offs_p, gx.to(GradX_ptr.dtype.element_ty), mask=mask_p)
+        tl.store(GradAlphaBC_ptr + pid, gamma * sech2 * d)
+        tl.store(GradGammaBC_ptr + pid, (t / r) * d)
+
+    @torch.library.custom_op("planar_eq::triton_spherical_dyt", mutates_args=())
+    def _op_spherical_dyt(
+        x: torch.Tensor,
+        alpha: torch.Tensor,
+        gamma: torch.Tensor,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        xc = x.contiguous()
+        B, C, P = xc.shape
+        out = torch.empty_like(xc)
+        block_p = triton.next_power_of_2(P)
+        _spherical_dyt_fwd_kernel[(B * C,)](
+            xc,
+            alpha.contiguous(),
+            gamma.contiguous(),
+            out,
+            C,
+            P,
+            eps,
+            block_p,
+        )
+        return out
+
+    @_op_spherical_dyt.register_fake
+    def _fake_spherical_dyt(
+        x: torch.Tensor,
+        alpha: torch.Tensor,
+        gamma: torch.Tensor,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        return torch.empty_like(x)
+
+    def _spherical_dyt_setup(ctx, inputs, output):
+        x, alpha, gamma, eps = inputs
+        ctx.save_for_backward(x, alpha, gamma)
+        ctx.eps = eps
+
+    def _spherical_dyt_bwd(ctx, grad_out: torch.Tensor):
+        x, alpha, gamma = ctx.saved_tensors
+        xc = x.contiguous()
+        gc_t = grad_out.contiguous()
+        B, C, P = xc.shape
+        gx = torch.empty_like(xc)
+        da_bc = torch.empty((B, C), device=xc.device, dtype=torch.float32)
+        dg_bc = torch.empty((B, C), device=xc.device, dtype=torch.float32)
+        block_p = triton.next_power_of_2(P)
+        _spherical_dyt_bwd_kernel[(B * C,)](
+            xc,
+            gc_t,
+            alpha.contiguous(),
+            gamma.contiguous(),
+            gx,
+            da_bc,
+            dg_bc,
+            C,
+            P,
+            ctx.eps,
+            block_p,
+        )
+        da = da_bc.sum(dim=0).to(alpha.dtype) if ctx.needs_input_grad[1] else None
+        dg = dg_bc.sum(dim=0).to(gamma.dtype) if ctx.needs_input_grad[2] else None
+        return gx if ctx.needs_input_grad[0] else None, da, dg, None
+
+    _op_spherical_dyt.register_autograd(_spherical_dyt_bwd, setup_context=_spherical_dyt_setup)
+
+    # ------------------------------------------------------------------
+    # 8. Fused Equivariant Clifford Interaction (zero roll / zero cat)
+    # ------------------------------------------------------------------
+
+    @triton.jit
+    def _clifford_interact_fwd_kernel(
+        Z1_ptr,
+        Z2_ptr,
+        Shifts_ptr,
+        Out_ptr,
+        C,
+        P,
+        NUM_SHIFTS: tl.constexpr,
+        IS_DIFF: tl.constexpr,
+        IS_SN: tl.constexpr,
+        SCALE: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+    ):
+        """Fused channel-rolled Clifford interaction for arbitrary order-k tensors (no commutator)."""
+        pid = tl.program_id(0)
+        b = pid // C
+        c = pid - b * C
+        offs_p = tl.arange(0, BLOCK_P)
+        mask_p = offs_p < P
+
+        bc_base = b * C * P
+        u = tl.load(Z1_ptr + bc_base + c * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+        z2 = tl.load(Z2_ptr + bc_base + c * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+        v = (z2 - u) if IS_DIFF else z2
+
+        out_b_base = b * (NUM_SHIFTS * 2 * C) * P
+        for m in range(NUM_SHIFTS):
+            s = tl.load(Shifts_ptr + m)
+            cs = (c - s + C) % C
+            u_s = tl.load(Z1_ptr + bc_base + cs * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+            z2_s = tl.load(Z2_ptr + bc_base + cs * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+            v_s = (z2_s - u_s) if IS_DIFF else z2_s
+
+            if IS_SN:
+                wedge = u * v_s - v * u_s
+                uv = u * v_s
+                inner = uv * tl.sigmoid(uv)
+            else:
+                dot_uc = tl.sum(u * v_s, axis=0) * SCALE
+                dot_cu = tl.sum(v * u_s, axis=0) * SCALE
+                wedge = dot_uc * u_s - dot_cu * u
+                inner = (dot_uc * tl.sigmoid(dot_uc)) * u
+
+            w_off = out_b_base + ((m * 2) * C + c) * P + offs_p
+            i_off = out_b_base + ((m * 2 + 1) * C + c) * P + offs_p
+            tl.store(Out_ptr + w_off, wedge.to(Out_ptr.dtype.element_ty), mask=mask_p)
+            tl.store(Out_ptr + i_off, inner.to(Out_ptr.dtype.element_ty), mask=mask_p)
+
+    @triton.jit
+    def _clifford_interact_bwd_kernel(
+        Z1_ptr,
+        Z2_ptr,
+        Shifts_ptr,
+        GradOut_ptr,
+        GradZ1_ptr,
+        GradZ2_ptr,
+        C,
+        P,
+        NUM_SHIFTS: tl.constexpr,
+        IS_DIFF: tl.constexpr,
+        IS_SN: tl.constexpr,
+        SCALE: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+    ):
+        """Atomic-free exact backward for _clifford_interact_fwd_kernel."""
+        pid = tl.program_id(0)
+        b = pid // C
+        c = pid - b * C
+        offs_p = tl.arange(0, BLOCK_P)
+        mask_p = offs_p < P
+
+        bc_base = b * C * P
+        u = tl.load(Z1_ptr + bc_base + c * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+        z2 = tl.load(Z2_ptr + bc_base + c * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+        v = (z2 - u) if IS_DIFF else z2
+
+        du = tl.zeros((BLOCK_P,), dtype=tl.float32)
+        dv = tl.zeros((BLOCK_P,), dtype=tl.float32)
+        out_b_base = b * (NUM_SHIFTS * 2 * C) * P
+
+        for m in range(NUM_SHIFTS):
+            s = tl.load(Shifts_ptr + m)
+            cs = (c - s + C) % C
+            cp = (c + s) % C
+
+            # Role 1: unshifted (c) paired with cs = (c - s) % C
+            u_s = tl.load(Z1_ptr + bc_base + cs * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+            z2_s = tl.load(Z2_ptr + bc_base + cs * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+            v_s = (z2_s - u_s) if IS_DIFF else z2_s
+            gw = tl.load(GradOut_ptr + out_b_base + ((m * 2) * C + c) * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+            gi = tl.load(GradOut_ptr + out_b_base + ((m * 2 + 1) * C + c) * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+
+            # Role 2: shifted (c appears as cs inside cp = (c + s) % C)
+            u_p = tl.load(Z1_ptr + bc_base + cp * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+            z2_p = tl.load(Z2_ptr + bc_base + cp * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+            v_p = (z2_p - u_p) if IS_DIFF else z2_p
+            gw_p = tl.load(GradOut_ptr + out_b_base + ((m * 2) * C + cp) * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+            gi_p = tl.load(GradOut_ptr + out_b_base + ((m * 2 + 1) * C + cp) * P + offs_p, mask=mask_p, other=0.0).to(tl.float32)
+
+            if IS_SN:
+                uv = u * v_s
+                sig = tl.sigmoid(uv)
+                dsilu = sig * (1.0 + uv * (1.0 - sig))
+                du += gw * v_s + gi * dsilu * v_s
+                dv += -gw * u_s
+
+                uv_p = u_p * v
+                sig_p = tl.sigmoid(uv_p)
+                dsilu_p = sig_p * (1.0 + uv_p * (1.0 - sig_p))
+                du += -gw_p * v_p
+                dv += gw_p * u_p + gi_p * dsilu_p * u_p
+            else:
+                dot_uc = tl.sum(u * v_s, axis=0) * SCALE
+                dot_cu = tl.sum(v * u_s, axis=0) * SCALE
+                sig = tl.sigmoid(dot_uc)
+                phi = dot_uc * sig
+                dphi = sig * (1.0 + dot_uc * (1.0 - sig))
+                gi_u = tl.sum(gi * u, axis=0)
+                gw_us = tl.sum(gw * u_s, axis=0)
+                gw_u = tl.sum(gw * u, axis=0)
+                du += phi * gi + (dphi * gi_u + gw_us) * SCALE * v_s - dot_cu * gw
+                dv += (-gw_u * SCALE) * u_s
+
+                dot_uc_p = tl.sum(u_p * v, axis=0) * SCALE
+                sig_p = tl.sigmoid(dot_uc_p)
+                dphi_p = sig_p * (1.0 + dot_uc_p * (1.0 - sig_p))
+                gi_up = tl.sum(gi_p * u_p, axis=0)
+                gwp_up = tl.sum(gw_p * u_p, axis=0)
+                gwp_u = tl.sum(gw_p * u, axis=0)
+                du += dot_uc_p * gw_p - (gwp_up * SCALE) * v_p
+                dv += (dphi_p * gi_up + gwp_u) * SCALE * u_p
+
+        dz1 = (du - dv) if IS_DIFF else du
+        dz2 = dv
+        tl.store(GradZ1_ptr + bc_base + c * P + offs_p, dz1.to(GradZ1_ptr.dtype.element_ty), mask=mask_p)
+        tl.store(GradZ2_ptr + bc_base + c * P + offs_p, dz2.to(GradZ2_ptr.dtype.element_ty), mask=mask_p)
+
+    @triton.jit
+    def _clifford_interact_r2_fwd_kernel(
+        Z1_ptr,
+        Z2_ptr,
+        Shifts_ptr,
+        Out_ptr,
+        C,
+        N: tl.constexpr,
+        NUM_SHIFTS: tl.constexpr,
+        IS_DIFF: tl.constexpr,
+        SCALE: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Fused rank-2 Clifford interaction (wedge + inner + Lie commutator [u, v_s]) for n <= 8."""
+        pid = tl.program_id(0)
+        b = pid // C
+        c = pid - b * C
+        P = N * N
+        offs_i = tl.arange(0, BLOCK_N)
+        offs_j = tl.arange(0, BLOCK_N)
+        mask_2d = (offs_i[:, None] < N) & (offs_j[None, :] < N)
+        idx_2d = offs_i[:, None] * N + offs_j[None, :]
+
+        bc_base = b * C * P
+        u = tl.load(Z1_ptr + bc_base + c * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+        z2 = tl.load(Z2_ptr + bc_base + c * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+        v = (z2 - u) if IS_DIFF else z2
+
+        out_b_base = b * (NUM_SHIFTS * 3 * C) * P
+        for m in range(NUM_SHIFTS):
+            s = tl.load(Shifts_ptr + m)
+            cs = (c - s + C) % C
+            u_s = tl.load(Z1_ptr + bc_base + cs * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            z2_s = tl.load(Z2_ptr + bc_base + cs * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            v_s = (z2_s - u_s) if IS_DIFF else z2_s
+
+            dot_uc = tl.sum(u * v_s) * SCALE
+            dot_cu = tl.sum(v * u_s) * SCALE
+            wedge = dot_uc * u_s - dot_cu * u
+            inner = (dot_uc * tl.sigmoid(dot_uc)) * u
+            comm = tl.sum(u[:, :, None] * v_s[None, :, :], axis=1) - tl.sum(v_s[:, :, None] * u[None, :, :], axis=1)
+
+            w_off = out_b_base + ((m * 3) * C + c) * P + idx_2d
+            i_off = out_b_base + ((m * 3 + 1) * C + c) * P + idx_2d
+            k_off = out_b_base + ((m * 3 + 2) * C + c) * P + idx_2d
+            tl.store(Out_ptr + w_off, wedge.to(Out_ptr.dtype.element_ty), mask=mask_2d)
+            tl.store(Out_ptr + i_off, inner.to(Out_ptr.dtype.element_ty), mask=mask_2d)
+            tl.store(Out_ptr + k_off, comm.to(Out_ptr.dtype.element_ty), mask=mask_2d)
+
+    @triton.jit
+    def _clifford_interact_r2_bwd_kernel(
+        Z1_ptr,
+        Z2_ptr,
+        Shifts_ptr,
+        GradOut_ptr,
+        GradZ1_ptr,
+        GradZ2_ptr,
+        C,
+        N: tl.constexpr,
+        NUM_SHIFTS: tl.constexpr,
+        IS_DIFF: tl.constexpr,
+        SCALE: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Atomic-free exact backward for rank-2 Clifford interaction (wedge + inner + commutator)."""
+        pid = tl.program_id(0)
+        b = pid // C
+        c = pid - b * C
+        P = N * N
+        offs_i = tl.arange(0, BLOCK_N)
+        offs_j = tl.arange(0, BLOCK_N)
+        mask_2d = (offs_i[:, None] < N) & (offs_j[None, :] < N)
+        idx_2d = offs_i[:, None] * N + offs_j[None, :]
+
+        bc_base = b * C * P
+        u = tl.load(Z1_ptr + bc_base + c * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+        z2 = tl.load(Z2_ptr + bc_base + c * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+        v = (z2 - u) if IS_DIFF else z2
+
+        du = tl.zeros((BLOCK_N, BLOCK_N), dtype=tl.float32)
+        dv = tl.zeros((BLOCK_N, BLOCK_N), dtype=tl.float32)
+        out_b_base = b * (NUM_SHIFTS * 3 * C) * P
+
+        for m in range(NUM_SHIFTS):
+            s = tl.load(Shifts_ptr + m)
+            cs = (c - s + C) % C
+            cp = (c + s) % C
+
+            # Role 1: unshifted (c) paired with cs
+            u_s = tl.load(Z1_ptr + bc_base + cs * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            z2_s = tl.load(Z2_ptr + bc_base + cs * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            v_s = (z2_s - u_s) if IS_DIFF else z2_s
+            gw = tl.load(GradOut_ptr + out_b_base + ((m * 3) * C + c) * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            gi = tl.load(GradOut_ptr + out_b_base + ((m * 3 + 1) * C + c) * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            gc = tl.load(GradOut_ptr + out_b_base + ((m * 3 + 2) * C + c) * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+
+            dot_uc = tl.sum(u * v_s) * SCALE
+            dot_cu = tl.sum(v * u_s) * SCALE
+            sig = tl.sigmoid(dot_uc)
+            phi = dot_uc * sig
+            dphi = sig * (1.0 + dot_uc * (1.0 - sig))
+            gi_u = tl.sum(gi * u)
+            gw_us = tl.sum(gw * u_s)
+            gw_u = tl.sum(gw * u)
+            du += phi * gi + (dphi * gi_u + gw_us) * SCALE * v_s - dot_cu * gw
+            du += tl.sum(gc[:, None, :] * v_s[None, :, :], axis=2) - tl.sum(v_s[:, :, None] * gc[:, None, :], axis=0)
+            dv += (-gw_u * SCALE) * u_s
+
+            # Role 2: shifted (c inside cp)
+            u_p = tl.load(Z1_ptr + bc_base + cp * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            z2_p = tl.load(Z2_ptr + bc_base + cp * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            v_p = (z2_p - u_p) if IS_DIFF else z2_p
+            gw_p = tl.load(GradOut_ptr + out_b_base + ((m * 3) * C + cp) * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            gi_p = tl.load(GradOut_ptr + out_b_base + ((m * 3 + 1) * C + cp) * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            gc_p = tl.load(GradOut_ptr + out_b_base + ((m * 3 + 2) * C + cp) * P + idx_2d, mask=mask_2d, other=0.0).to(tl.float32)
+
+            dot_uc_p = tl.sum(u_p * v) * SCALE
+            sig_p = tl.sigmoid(dot_uc_p)
+            dphi_p = sig_p * (1.0 + dot_uc_p * (1.0 - sig_p))
+            gi_up = tl.sum(gi_p * u_p)
+            gwp_up = tl.sum(gw_p * u_p)
+            gwp_u = tl.sum(gw_p * u)
+            du += dot_uc_p * gw_p - (gwp_up * SCALE) * v_p
+            dv += (dphi_p * gi_up + gwp_u) * SCALE * u_p
+            dv += tl.sum(u_p[:, :, None] * gc_p[:, None, :], axis=0) - tl.sum(gc_p[:, None, :] * u_p[None, :, :], axis=2)
+
+        dz1 = (du - dv) if IS_DIFF else du
+        dz2 = dv
+        tl.store(GradZ1_ptr + bc_base + c * P + idx_2d, dz1.to(GradZ1_ptr.dtype.element_ty), mask=mask_2d)
+        tl.store(GradZ2_ptr + bc_base + c * P + idx_2d, dz2.to(GradZ2_ptr.dtype.element_ty), mask=mask_2d)
+
+    @torch.library.custom_op("planar_eq::triton_clifford_interact", mutates_args=())
+    def _op_clifford_interact(
+        z1: torch.Tensor,
+        z2: torch.Tensor,
+        shifts: torch.Tensor,
+        is_diff: bool,
+        is_sn: bool,
+        use_comm: bool,
+        n: int,
+        scale: float,
+    ) -> torch.Tensor:
+        z1c = z1.contiguous()
+        z2c = z2.contiguous()
+        shc = shifts.contiguous()
+        B, C, P = z1c.shape
+        num_shifts = int(shc.numel())
+        branches = 3 if (use_comm and not is_sn) else 2
+        out = torch.empty((B, num_shifts * branches * C, P), device=z1c.device, dtype=z1c.dtype)
+        if use_comm and not is_sn:
+            block_n = triton.next_power_of_2(n)
+            _clifford_interact_r2_fwd_kernel[(B * C,)](
+                z1c, z2c, shc, out, C, n, num_shifts, is_diff, scale, block_n
+            )
+        else:
+            block_p = triton.next_power_of_2(P)
+            _clifford_interact_fwd_kernel[(B * C,)](
+                z1c, z2c, shc, out, C, P, num_shifts, is_diff, is_sn, scale, block_p
+            )
+        return out
+
+    @_op_clifford_interact.register_fake
+    def _fake_clifford_interact(
+        z1: torch.Tensor,
+        z2: torch.Tensor,
+        shifts: torch.Tensor,
+        is_diff: bool,
+        is_sn: bool,
+        use_comm: bool,
+        n: int,
+        scale: float,
+    ) -> torch.Tensor:
+        B, C, P = z1.shape
+        num_shifts = int(shifts.numel())
+        branches = 3 if (use_comm and not is_sn) else 2
+        return torch.empty((B, num_shifts * branches * C, P), device=z1.device, dtype=z1.dtype)
+
+    def _clifford_interact_setup(ctx, inputs, output):
+        z1, z2, shifts, is_diff, is_sn, use_comm, n, scale = inputs
+        ctx.save_for_backward(z1, z2, shifts)
+        ctx.is_diff = is_diff
+        ctx.is_sn = is_sn
+        ctx.use_comm = use_comm
+        ctx.n = n
+        ctx.scale = scale
+
+    def _clifford_interact_bwd(ctx, grad_out: torch.Tensor):
+        z1, z2, shifts = ctx.saved_tensors
+        z1c = z1.contiguous()
+        z2c = z2.contiguous()
+        shc = shifts.contiguous()
+        gc_t = grad_out.contiguous()
+        B, C, P = z1c.shape
+        num_shifts = int(shc.numel())
+        gz1 = torch.empty_like(z1c)
+        gz2 = torch.empty_like(z2c)
+        if ctx.use_comm and not ctx.is_sn:
+            block_n = triton.next_power_of_2(ctx.n)
+            _clifford_interact_r2_bwd_kernel[(B * C,)](
+                z1c, z2c, shc, gc_t, gz1, gz2, C, ctx.n, num_shifts, ctx.is_diff, ctx.scale, block_n
+            )
+        else:
+            block_p = triton.next_power_of_2(P)
+            _clifford_interact_bwd_kernel[(B * C,)](
+                z1c, z2c, shc, gc_t, gz1, gz2, C, P, num_shifts, ctx.is_diff, ctx.is_sn, ctx.scale, block_p
+            )
+        return (
+            gz1 if ctx.needs_input_grad[0] else None,
+            gz2 if ctx.needs_input_grad[1] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+    _op_clifford_interact.register_autograd(_clifford_interact_bwd, setup_context=_clifford_interact_setup)
+
 
 # ------------------------------------------------------------------
 # Public API
@@ -2331,3 +2827,31 @@ def triton_brauer_2_2(
     if not HAS_TRITON:
         raise RuntimeError("Triton is not available in this environment.")
     return _op_brauer_2_2(x, w_id, w_tr, w_tp, allow_tf32)
+
+
+def triton_spherical_dyt(
+    x_flat: torch.Tensor,
+    alpha: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Fused Triton Spherical Dynamic Tanh (fwd + atomic-free exact bwd) for ``P <= 4096``."""
+    if not HAS_TRITON:
+        raise RuntimeError("Triton is not available in this environment.")
+    return _op_spherical_dyt(x_flat, alpha, gamma, eps)
+
+
+def triton_clifford_interact(
+    z1_flat: torch.Tensor,
+    z2_flat: torch.Tensor,
+    shifts: torch.Tensor,
+    is_diff: bool = True,
+    is_sn: bool = False,
+    use_comm: bool = False,
+    n: int = 3,
+    scale: float = 1.0,
+) -> torch.Tensor:
+    """Fused Triton channel-rolled Equivariant Clifford interaction (zero roll / zero cat)."""
+    if not HAS_TRITON:
+        raise RuntimeError("Triton is not available in this environment.")
+    return _op_clifford_interact(z1_flat, z2_flat, shifts, is_diff, is_sn, use_comm, n, scale)
