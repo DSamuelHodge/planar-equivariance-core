@@ -9,14 +9,7 @@ from planar_eq.core.diagrams import (
     prune_dependent_basis,
 )
 from planar_eq.core.geometry import compute_pairwise_geometry
-from planar_eq.core.layers import (
-    EquivariantCliffordInteraction,
-    MatrixFreePlanarLinear,
-    PlanarCliffordBlock,
-    PlanarQuadraticBlock,
-    SphericalDyT,
-    compute_safe_svd_precond,
-)
+from planar_eq.core.layers import MatrixFreePlanarLinear, PlanarQuadraticBlock
 from planar_eq.core.ops import (
     apply_factorization,
     decompose_stf_rank2,
@@ -45,17 +38,13 @@ from planar_eq.core.packed import (
 )
 
 __all__ = [
-    "EquivariantCliffordInteraction",
     "Factorization",
     "MatrixFreePlanarLinear",
     "PackedSymmetricPlanarLinear",
-    "PlanarCliffordBlock",
     "PlanarDiagram",
     "PlanarQuadraticBlock",
-    "SphericalDyT",
     "apply_factorization",
     "compute_pairwise_geometry",
-    "compute_safe_svd_precond",
     "decompose_stf_rank2",
     "decompose_stf_rank4",
     "generate_basis",

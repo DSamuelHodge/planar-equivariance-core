@@ -1,17 +1,13 @@
 """planar-equivariance-core: Matrix-free equivariant tensor engine for PyTorch."""
 
 from planar_eq.core import (
-    EquivariantCliffordInteraction,
     Factorization,
     MatrixFreePlanarLinear,
     PackedSymmetricPlanarLinear,
-    PlanarCliffordBlock,
     PlanarDiagram,
     PlanarQuadraticBlock,
-    SphericalDyT,
     apply_factorization,
     compute_pairwise_geometry,
-    compute_safe_svd_precond,
     decompose_stf_rank2,
     decompose_stf_rank4,
     generate_basis,
@@ -42,17 +38,13 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
-    "EquivariantCliffordInteraction",
     "Factorization",
     "MatrixFreePlanarLinear",
     "PackedSymmetricPlanarLinear",
-    "PlanarCliffordBlock",
     "PlanarDiagram",
     "PlanarQuadraticBlock",
-    "SphericalDyT",
     "apply_factorization",
     "compute_pairwise_geometry",
-    "compute_safe_svd_precond",
     "decompose_stf_rank2",
     "decompose_stf_rank4",
     "generate_basis",
